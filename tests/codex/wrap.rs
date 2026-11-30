@@ -145,7 +145,7 @@ exit 3
 #[cfg(unix)]
 const FAKE_CODEX: &str = r#"
 now=$(date -u +%s)
-iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%S.000Z; }
+iso() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%S.000Z 2>/dev/null || date -u -r "$1" +%Y-%m-%dT%H:%M:%S.000Z; }
 dir="$CODEX_HOME/sessions/$(date -u +%Y/%m/%d)"
 mkdir -p "$dir"
 {
@@ -153,7 +153,10 @@ mkdir -p "$dir"
   printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"primary":{"used_percent":100.0,"window_minutes":300,"resets_at":%s}}}}\n' "$(iso $((now - 200)))" "$((now - 100))"
   printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"task_complete","turn_id":"t","error":{"message":"limit","codex_error_info":"usage_limit_exceeded"}}}\n' "$(iso $((now - 200)))"
 } > "$dir/rollout-test.jsonl"
-line=$(timeout --foreground 15 head -n 1)
+(sleep 15; kill $$) </dev/null >/dev/null 2>&1 &
+watchdog=$!
+IFS= read -r line
+kill "$watchdog" 2>/dev/null
 printf 'GOT[%s]' "$line"
 sleep 1
 exit 3
