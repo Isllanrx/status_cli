@@ -2,9 +2,8 @@ mod launch;
 mod sessions;
 mod turn;
 mod window;
-pub mod wrap;
 
-pub use launch::{GUARD_VAR, SHIM_VAR, command, installed_status_cli, interactive};
+pub use launch::{GUARD_VAR, SHIM_VAR, command, installed_status_cli, interactive, without};
 
 use std::env;
 use std::error::Error;
@@ -17,6 +16,7 @@ use serde_json::Value;
 
 use crate::shared::payload::{ContextWindow, Cost, Effort, Model, Payload, RateLimits, Window};
 use crate::shared::telemetry;
+use crate::shared::time::parse_utc_millis;
 
 const TAIL_BYTES: u64 = 256 * 1024;
 const RESCAN_MS: u64 = 5_000;
@@ -24,6 +24,9 @@ const RESCAN_MS: u64 = 5_000;
 const CONTEXT_BASELINE_TOKENS: f64 = 12_000.0;
 const DAY_MINUTES: u64 = 1_440;
 const LAUNCH_RESCAN_MS: u64 = 1_000;
+const RESUME_GRACE_MS: u64 = 60_000;
+pub const RESUME_PROMPT: &str = "Your usage limit has reset. Continue where you left off.";
+pub const NO_AUTO_RESUME_VAR: &str = "STATUS_CLI_NO_AUTO_RESUME";
 
 #[derive(Default)]
 pub struct Reader {
@@ -100,9 +103,17 @@ pub fn parse_session(file: &Path) -> Result<Payload, Box<dyn Error>> {
 fn parse(file: &Path, turns: &mut turn::Turns) -> Result<Payload, Box<dyn Error>> {
     let mut payload = Payload { product: Some("codex".to_owned()), ..Payload::default() };
     let mut tokens = None;
+    let mut turn_seen = false;
     for record in tail_records(file)?.iter().rev() {
         let body = &record["payload"];
         match (record["type"].as_str(), body["type"].as_str()) {
+            (Some("event_msg"), Some("task_started" | "turn_started" | "turn_aborted")) => turn_seen = true,
+            (Some("event_msg"), Some("task_complete" | "turn_complete")) if !turn_seen => {
+                turn_seen = true;
+                if body["error"]["codex_error_info"] == "usage_limit_exceeded" {
+                    payload.usage_limited_at = record["timestamp"].as_str().and_then(parse_utc_millis);
+                }
+            }
             (Some("turn_context"), _) if payload.model.is_none() => apply_turn(&mut payload, body),
             (Some("event_msg"), Some("thread_settings_applied")) if payload.model.is_none() => {
                 apply_turn(&mut payload, &body["thread_settings"])
@@ -125,7 +136,7 @@ fn parse(file: &Path, turns: &mut turn::Turns) -> Result<Payload, Box<dyn Error>
             }
             _ => {}
         }
-        if payload.model.is_some() && payload.rate_limits.is_some() && tokens.is_some() {
+        if payload.model.is_some() && payload.rate_limits.is_some() && tokens.is_some() && turn_seen {
             break;
         }
     }
@@ -150,6 +161,20 @@ fn apply_turn(payload: &mut Payload, body: &Value) {
     });
     let effort = body["effort"].as_str().or_else(|| body["reasoning_effort"].as_str());
     payload.effort = effort.map(|level| Effort { level: level.to_owned() });
+}
+
+pub fn resume_due(payload: &Payload, now: u64) -> Option<u64> {
+    let limited_at = payload.usage_limited_at?;
+    let limits = payload.rate_limits.as_ref()?;
+    let windows: Vec<(f64, u64)> = [&limits.five_hour, &limits.seven_day]
+        .into_iter()
+        .flatten()
+        .filter_map(|w| Some((w.used_percentage?, (w.resets_at? * 1000.0) as u64)))
+        .filter(|(_, at)| *at > limited_at)
+        .collect();
+    let blocked = windows.iter().filter(|(used, _)| *used >= 100.0).map(|(_, at)| *at).max();
+    let reset = blocked.or_else(|| windows.iter().map(|(_, at)| *at).min())?;
+    (now >= reset + RESUME_GRACE_MS).then_some(limited_at)
 }
 
 fn rate_limits(limits: &Value) -> RateLimits {
@@ -232,6 +257,29 @@ fn window(value: &Value) -> Option<Window> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turn_stopped_by_the_usage_limit_resumes_after_the_reset() {
+        let dir = std::env::temp_dir().join(format!("status_cli-codex-limit-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("rollout.jsonl");
+        let started = r#"{"timestamp":"2026-11-30T12:00:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t"}}"#;
+        let mut lines = vec![
+            started,
+            r#"{"timestamp":"2026-11-30T12:00:01.000Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"primary":{"used_percent":100.0,"window_minutes":300,"resets_at":1796090400},"secondary":{"used_percent":40.0,"window_minutes":10080,"resets_at":1796600000}}}}"#,
+            r#"{"timestamp":"2026-11-30T12:00:01.500Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"t","error":{"message":"You've hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}}"#,
+        ];
+        fs::write(&file, lines.join("\n") + "\n").unwrap();
+        let payload = parse_session(&file).unwrap().validated();
+        let limited = parse_utc_millis("2026-11-30T12:00:01.500Z");
+        assert_eq!(payload.usage_limited_at, limited);
+        assert_eq!(resume_due(&payload, 1_796_090_400_000), None);
+        assert_eq!(resume_due(&payload, 1_796_090_400_000 + RESUME_GRACE_MS), limited);
+        lines.push(started);
+        fs::write(&file, lines.join("\n") + "\n").unwrap();
+        assert_eq!(parse_session(&file).unwrap().usage_limited_at, None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_model_switch_shows_before_the_next_turn() {

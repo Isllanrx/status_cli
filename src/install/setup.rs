@@ -56,7 +56,7 @@ pub fn run() -> Vec<Result<String, String>> {
         Ok(exe) => {
             outcomes.extend(remove_old_alias(&exe).map(Ok));
             if cfg!(windows) {
-                outcomes.push(shim::install(&exe));
+                outcomes.extend(shim::install(&exe));
             }
         }
         Err(err) => outcomes.push(Err(format!("codex: not intercepted ({err})"))),
@@ -140,7 +140,7 @@ pub fn doctor() -> (Vec<String>, bool) {
         );
     }
     if cfg!(windows) {
-        lines.push(shim::doctor());
+        lines.extend(shim::doctor());
     }
     let errors = telemetry::recent_errors(5);
     lines.push(format!("info    error log: {} ({} recent)", telemetry::error_log().display(), errors.len()));

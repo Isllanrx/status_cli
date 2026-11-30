@@ -28,6 +28,10 @@ pub struct Payload {
     #[serde(default, deserialize_with = "lenient")]
     pub execution_mode: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
+    pub agent_state: Option<String>,
+    #[serde(default)]
+    pub banked_resets: Option<Value>,
+    #[serde(default, deserialize_with = "lenient")]
     pub fast_mode: Option<bool>,
     #[serde(default, deserialize_with = "lenient")]
     pub rate_limits: Option<RateLimits>,
@@ -43,6 +47,8 @@ pub struct Payload {
     pub terminal_width: Option<usize>,
     #[serde(skip)]
     pub usage_changed_at: Option<u64>,
+    #[serde(skip)]
+    pub usage_limited_at: Option<u64>,
 }
 
 #[derive(Clone, Default, Deserialize)]

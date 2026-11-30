@@ -84,13 +84,18 @@ fn readings(payload: &Payload, now: u64) -> Readings {
 }
 
 fn merge(stored: &Store, source: Option<String>, current: Readings, now: u64) -> Store {
+    let kept = |r: &Reading| {
+        r.resets_at > now || (r.resets_at == NOT_STARTED && now.saturating_sub(r.changed_at) < NOT_STARTED_TTL_MS)
+    };
     let live = |readings: &Readings| -> Readings {
-        let kept = |r: &Reading| {
-            r.resets_at > now || (r.resets_at == NOT_STARTED && now.saturating_sub(r.changed_at) < NOT_STARTED_TTL_MS)
-        };
         readings.iter().filter(|(_, r)| kept(r)).map(|(k, r)| (k.clone(), *r)).collect()
     };
-    let mut shared = live(&stored.shared);
+    let cleared = |r: &Reading| match r.resets_at {
+        at if at != NOT_STARTED && at <= now => Reading { used: 0.0, resets_at: NOT_STARTED, changed_at: at },
+        _ => *r,
+    };
+    let mut shared: Readings =
+        stored.shared.iter().map(|(k, r)| (k.clone(), cleared(r))).filter(|(_, r)| kept(r)).collect();
     let mut sources: BTreeMap<String, Readings> =
         stored.sources.iter().map(|(k, r)| (k.clone(), live(r))).filter(|(_, r)| !r.is_empty()).collect();
     let previous = source.as_ref().map(|source| stored.sources.get(source).cloned().unwrap_or_default());
@@ -234,9 +239,29 @@ mod tests {
     }
 
     #[test]
-    fn expired_readings_and_sources_are_dropped() {
+    fn an_expired_window_reads_zero_until_the_next_one() {
         let stored = store("a", "seven_day", reading(50.0, NOW - 1));
-        assert_eq!(merge(&stored, None, Readings::new(), NOW), Store::default());
+        let merged = merge(&stored, None, Readings::new(), NOW);
+        let cleared = Reading { used: 0.0, resets_at: NOT_STARTED, changed_at: NOW - 1 };
+        assert_eq!(merged, Store { shared: one("seven_day", cleared), sources: BTreeMap::new() });
+        let next = merge(&merged, Some("a".to_owned()), one("seven_day", reading(3.0, NOW + 3_600_000)), NOW);
+        assert_eq!(next.shared["seven_day"], reading(3.0, NOW + 3_600_000));
+        let old = store("a", "seven_day", reading(50.0, NOW - NOT_STARTED_TTL_MS - 1));
+        assert!(merge(&old, None, Readings::new(), NOW).shared.is_empty());
+    }
+
+    #[test]
+    fn claude_dropping_a_window_at_its_reset_shows_zero() {
+        let dir = std::env::temp_dir().join(format!("status_cli-usage-reset-{}", std::process::id()));
+        let resets = (NOW + 60_000) / 1000;
+        let before = format!(
+            r#"{{"session_id":"s","rate_limits":{{"five_hour":{{"used_percentage":72,"resets_at":{resets}}}}}}}"#
+        );
+        share(&dir, &parse(&before), NOW);
+        let after = share(&dir, &parse(r#"{"session_id":"s","rate_limits":{}}"#), NOW + 61_000);
+        let five = after.rate_limits.unwrap().five_hour.unwrap();
+        assert_eq!((five.used_percentage, five.resets_at), (Some(0.0), Some(0.0)));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

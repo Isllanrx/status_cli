@@ -27,7 +27,11 @@ runs through status_cli (Windows) and the detected terminal and language. It exi
 
 The status line checks for a new release on its own at most once an hour: it starts a detached `status_cli update`
 in the background (one per machine, claimed through `auto-update.stamp` in the cache folder) so the line itself never
-waits on the network, and open sessions run the new binary on their next refresh. Builds running from a cargo `target`
+waits on the network, and open sessions run the new binary on their next refresh. On Windows the line first marks its
+own stdin, stdout and stderr as not inheritable: `CreateProcess` hands every inheritable handle to the child, and a
+detached child holding the host's stdout pipe kept it open for the whole update or `agy -p /usage` run (about 9 s), so
+the host waited for end of output and agy killed the line after 5 s (`statusline: command failed: exit status 1`
+in agy's log). Builds running from a cargo `target`
 folder never update themselves, and `STATUS_CLI_NO_AUTO_UPDATE=1` turns it off.
 
 `status_cli update` moves to the latest GitHub release. It compares the release tag with the running version and stops
@@ -144,6 +148,37 @@ status line configured Codex drops "? for shortcuts" and "N% context left" from 
 unless raw scrollback mode is on, so only this line is shown. An empty list (`[]`) or a missing key brings the native
 footer back.
 
+### agy wrapper
+
+agy runs its status line only when the agent state changes (in agy 1.5.20 `Manager.notify` is the only caller of
+`triggerStatusLineUpdate`), has no refresh timer, fires no `Stop` hook after a quota error (none of the 19 quota errors
+in the local logs had one) and has no auto-resume. `status_cli agy`, and the `agy.exe` shim that `status_cli setup`
+places next to `codex.exe` when agy is on `PATH`, runs agy in a pseudo-terminal the same way as Codex: the last two
+rows hold the line and it is redrawn every 250 ms. The shim follows the Codex rules, with `STATUS_CLI_IN_AGY` as the
+guard; it forwards to the `status_cli` on `PATH`, so updates reach it, but adding `agy.exe` to an existing install
+needs `status_cli setup` once from an elevated PowerShell.
+
+agy still supplies the data. The wrapper starts it with
+`--settings {"statusLine":{"type":"command","command":"<path of this status_cli>"}}`, which applies to that session
+only (the rest of settings.json still loads; nothing is added when you pass your own `--settings`), and with
+`STATUS_CLI_AGY_FEED=<wrapper pid>`. When agy runs the line, status_cli sees the variable, saves the payload as
+`agy-feed-<pid>.json` in the cache folder and prints a blank (U+2800), so agy's own line stays empty instead of
+showing twice. The wrapper reads the file again whenever it changes, counts `reset_in_seconds` down from its
+modification time and deletes it on exit. The path is absolute because a bare `status_cli` in agy's settings may
+resolve to another copy. On Windows it is not quoted: agy runs it through `cmd /c` from Go, which quotes an argument
+with spaces itself, and a pre-quoted path reaches cmd as `\"…\"`, which cmd cannot parse. Elsewhere it is
+single-quoted for `sh -c`.
+
+A turn counts as stopped by the quota when the wrapper saw it running (`agent_state` `working` or `tool_use`) and the
+next payload outside those states has one of the current model's buckets spent (at least 99.5% used and not
+disabled). A turn that ends with quota left, or a new turn, clears it, and opening agy with the quota already spent
+arms nothing. One minute
+after the latest reset among the spent buckets the wrapper types `Your quota has reset. Continue where you left off.`
+and presses Enter 300 ms later, with the same typing rules as Codex. It does not type while `banked_resets` reports a
+claimable reset: agy then shows its quota reset card, and the card's key handler (`quotaResetCard.update`, read with
+Ghidra) takes `y` and Enter as "redeem a banked reset", so typed text could spend one. Subcommands and one-shot runs
+(`-p`/`--print`/`--prompt`, `--help`, `--version`, `plugin`, `update`, `mcp`, `models` and the like) run agy directly.
+
 ## What it shows
 
 | Segment | Meaning |
@@ -170,9 +205,15 @@ account (`usage-claude.json`, `usage-codex.json`, `usage-agy.json` in the cache 
 changed (or a session reporting for the first time) has just heard from the server, so its reading becomes the shared
 value, while a session repeating an old reading does not. Usage can go down inside a window (Codex rollouts show
 drops such as 97% to 93% with the same reset time), so the latest change wins, not the highest value. A reading with
-a reset time more than 15 minutes later starts a new window, and expired windows and sessions are dropped. Every open
+a reset time more than 15 minutes later starts a new window, and expired sessions are dropped. Every open
 terminal then shows the same value, and a new session shows it before its first response. A window whose reset time
-has passed shows 0% until the host reports the new one, instead of the usage from before the reset. agy reports a
+has passed shows 0% until the host reports the new one, instead of the usage from before the reset: the shared file
+keeps it as a cleared reading (0%, no reset time) for up to 7 days, because Claude Code drops a window from
+`rate_limits` as soon as its `resets_at` passes and would otherwise leave the column empty until the next response.
+Claude Code re-runs the line at `resets_at` and every second (`refreshInterval: 1`), and the Codex wrapper redraws
+every 250 ms, so the gauge falls to 0% with the usual 3-second transition right at the reset. agy only runs the
+command on agent state changes; through the agy wrapper the line is redrawn every 250 ms from the last payload, so
+the reset shows at once there too, while agy started without it shows the reset on its next state change. agy reports a
 window that hasn't started yet (a group nobody used this week) with `reset_time` `1970-01-01T00:00:00Z` and the whole
 quota left; when a session newly reports that, the shared reading for the bucket is dropped, so an old 100% from
 another conversation doesn't stick.
@@ -230,6 +271,21 @@ file Codex itself writes, so it works with or without the wrapper. A window that
 Codex runs only hooks you trust: after `status_cli setup`, approve the new ones once with `/hooks` in Codex.
 Running setup again replaces the previous guard entries and leaves every other hook alone.
 
+### Continuing after the limit resets
+
+When a turn stops because the usage limit ran out, the agent picks it up again once the limit resets:
+
+| Host | How |
+| --- | --- |
+| Claude Code | Built in: "Continue automatically at usage limit" in `/config` (`autoContinueAtUsageLimit`, on by default since 2.1.234); a `Notification` hook sees `quota_auto_resume_fired` |
+| Codex CLI | The wrapper. Codex has no auto-resume; its session file ends the stopped turn with `task_complete` whose `error.codex_error_info` is `usage_limit_exceeded`. Once the blocked window (the one at 100% in the last `token_count`, or the soonest reset when none is) has reset plus one minute, the wrapper types `Your usage limit has reset. Continue where you left off.` into Codex and presses Enter 300 ms later, so Codex's paste-burst detection (Enter within 120 ms of fast typing becomes a newline) doesn't swallow it |
+| agy | The agy wrapper. agy has no auto-resume, no timer and no `Stop` hook after a quota error, so only something outside agy can start the turn: the wrapper watches the payload agy feeds it and types `Your quota has reset. Continue where you left off.` one minute after the spent bucket resets, never while a banked reset is claimable (see the agy wrapper above) |
+
+Each wrapper sends it once per stopped turn, and not at all if you typed or pasted anything in that terminal after the
+turn stopped, so it never mixes into a draft. Input that starts with an escape (focus in/out, cursor reports, arrow
+keys) doesn't count as typing, so switching windows doesn't cancel it. If the limit is still in effect, Codex stops again and the next reset
+retries. `STATUS_CLI_NO_AUTO_RESUME=1` turns it off. `status_cli codex --watch` only draws the line and never types.
+
 ## Languages
 
 Labels follow the system language, with English for anything else. `STATUS_CLI_LANG` overrides it; otherwise
@@ -276,7 +332,10 @@ Everything works out of the box. These environment variables change the defaults
 | `NO_COLOR` | No colors |
 | `STATUS_CLI_LOG` | JSON Lines log with per-phase timings, host, model, effort and the rendered line |
 | `STATUS_CLI_NO_AUTO_UPDATE` | No hourly background update check |
+| `STATUS_CLI_NO_AUTO_RESUME` | The Codex and agy wrappers do not continue a turn stopped by the usage limit after the reset |
 | `STATUS_CLI_CODEX` | Program the wrapper runs instead of the real `codex` |
+| `STATUS_CLI_AGY` | Program the agy wrapper runs instead of the real `agy` |
+| `STATUS_CLI_NO_SHIM` | `status_cli setup` does not install the `codex.exe`/`agy.exe` shims |
 
 ## Compatibility
 

@@ -4,53 +4,80 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
-const LAUNCHERS: [&str; 5] = ["codex.exe", "codex.cmd", "codex.bat", "codex.ps1", "codex"];
 const BACKUP: &str = "machine-path.bak";
 const SKIP_VAR: &str = "STATUS_CLI_NO_SHIM";
+
+struct Tool {
+    name: &'static str,
+    product: &'static str,
+    launchers: &'static [&'static str],
+}
+
+const TOOLS: [Tool; 2] = [
+    Tool { name: "codex", product: "Codex", launchers: &["codex.exe", "codex.cmd", "codex.bat", "codex.ps1", "codex"] },
+    Tool { name: "agy", product: "agy", launchers: &["agy.exe", "agy.cmd", "agy"] },
+];
 
 pub fn dir() -> Option<PathBuf> {
     env::var_os("ProgramFiles").map(|dir| PathBuf::from(dir).join("status_cli"))
 }
 
-pub fn install(exe: &Path) -> Result<String, String> {
+pub fn install(exe: &Path) -> Vec<Result<String, String>> {
+    TOOLS.iter().map(|tool| install_tool(exe, tool)).collect()
+}
+
+fn install_tool(exe: &Path, tool: &Tool) -> Result<String, String> {
+    let name = tool.name;
     if env::var_os(SKIP_VAR).is_some() {
-        return Ok(format!("codex: not intercepted ({SKIP_VAR} is set)"));
+        return Ok(format!("{name}: not intercepted ({SKIP_VAR} is set)"));
     }
-    let dir = dir().ok_or("codex: ProgramFiles is not set; not intercepted")?;
-    if first_launcher().is_none() {
-        return Ok("codex: not on PATH, not intercepted; run `status_cli setup` after installing Codex".to_owned());
+    let dir = dir().ok_or_else(|| format!("{name}: ProgramFiles is not set; not intercepted"))?;
+    if first_launcher(tool).is_none() {
+        return Ok(format!(
+            "{name}: not on PATH, not intercepted; run `status_cli setup` after installing {}",
+            tool.product
+        ));
     }
-    let shim = dir.join(format!("codex{}", env::consts::EXE_SUFFIX));
+    let shim = dir.join(format!("{name}{}", env::consts::EXE_SUFFIX));
     let done = copy(exe, &shim).and_then(|()| route(&dir));
     match done {
         Ok(()) => {
-            Ok(format!("codex: runs through {} (first on the machine PATH; open a new terminal)", shim.display()))
+            Ok(format!("{name}: runs through {} (first on the machine PATH; open a new terminal)", shim.display()))
         }
         Err(err) if err.kind() == ErrorKind::PermissionDenied => Ok(format!(
-            "codex: not intercepted; run `status_cli setup` once from an elevated PowerShell (writes {} and the machine PATH)",
+            "{name}: not intercepted; run `status_cli setup` once from an elevated PowerShell (writes {} and the machine PATH)",
             dir.display()
         )),
-        Err(err) => Err(format!("codex: not intercepted, {err} -> {}", dir.display())),
+        Err(err) => Err(format!("{name}: not intercepted, {err} -> {}", dir.display())),
     }
 }
 
-pub fn doctor() -> String {
-    let Some(dir) = dir() else { return "info    codex is not intercepted: ProgramFiles is not set".to_owned() };
-    match first_launcher() {
-        Some(first) if same(&first.to_string_lossy(), &dir.to_string_lossy()) => {
-            format!("ok      codex runs through status_cli -> {}", dir.display())
-        }
-        Some(first) => format!(
-            "info    codex resolves to {} first; run `status_cli setup` from an elevated PowerShell, then open a new terminal",
-            first.display()
-        ),
-        None => "info    codex is not on PATH".to_owned(),
-    }
+pub fn doctor() -> Vec<String> {
+    TOOLS
+        .iter()
+        .map(|tool| {
+            let name = tool.name;
+            let Some(dir) = dir() else { return format!("info    {name} is not intercepted: ProgramFiles is not set") };
+            match first_launcher(tool) {
+                Some(first) if same(&first.to_string_lossy(), &dir.to_string_lossy()) => {
+                    format!("ok      {name} runs through status_cli -> {}", dir.display())
+                }
+                Some(first) => format!(
+                    "info    {name} resolves to {} first; run `status_cli setup` from an elevated PowerShell, then open a new terminal",
+                    first.display()
+                ),
+                None => format!("info    {name} is not on PATH"),
+            }
+        })
+        .collect()
 }
 
-fn first_launcher() -> Option<PathBuf> {
-    env::var_os("PATH")
-        .and_then(|path| env::split_paths(&path).find(|entry| LAUNCHERS.iter().any(|name| entry.join(name).is_file())))
+fn launches(tool: &Tool, entry: &Path) -> bool {
+    tool.launchers.iter().any(|name| entry.join(name).is_file())
+}
+
+fn first_launcher(tool: &Tool) -> Option<PathBuf> {
+    env::var_os("PATH").and_then(|path| env::split_paths(&path).find(|entry| launches(tool, entry)))
 }
 
 fn copy(exe: &Path, shim: &Path) -> io::Result<()> {
@@ -68,7 +95,7 @@ fn route(dir: &Path) -> io::Result<()> {
     let dir_text = dir.to_string_lossy();
     let placed = place(&current, &dir_text, |entry| {
         let entry = PathBuf::from(expand(entry));
-        LAUNCHERS.iter().any(|name| entry.join(name).is_file())
+        TOOLS.iter().any(|tool| launches(tool, &entry))
     });
     if placed == current {
         return Ok(());

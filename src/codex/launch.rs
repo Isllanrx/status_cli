@@ -3,6 +3,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use super::sessions::same_dir;
+use crate::wrap::Launch;
 
 pub const SHIM_VAR: &str = "STATUS_CLI_SHIM";
 pub const GUARD_VAR: &str = "STATUS_CLI_IN_CODEX";
@@ -52,12 +53,6 @@ pub fn interactive(args: &[String]) -> bool {
     args.iter().find(|arg| !arg.starts_with('-')).is_none_or(|first| !SUBCOMMANDS.contains(&first.as_str()))
 }
 
-pub struct Launch {
-    pub program: String,
-    pub args: Vec<String>,
-    pub env: Vec<(String, OsString)>,
-}
-
 pub fn command(args: &[String], shim: Option<&Path>) -> Launch {
     let mut env = vec![(GUARD_VAR.to_owned(), OsString::from("1"))];
     if let (Some(shim), Some(path)) = (shim, env::var_os("PATH"))
@@ -85,7 +80,7 @@ pub fn installed_status_cli(shim: &Path) -> Option<PathBuf> {
         .find(|exe| exe.is_file())
 }
 
-fn without(path: &OsString, dir: &Path) -> Option<OsString> {
+pub fn without(path: &OsString, dir: &Path) -> Option<OsString> {
     env::join_paths(env::split_paths(path).filter(|entry| !same_dir(entry, dir))).ok()
 }
 

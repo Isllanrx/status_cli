@@ -19,3 +19,4 @@ GEMINI.md
 .copilot/
 graphify-out/
 .gitattributes
+.codegraph/

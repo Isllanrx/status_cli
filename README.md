@@ -86,7 +86,7 @@ bars and icons go, then whole columns from the right.
 
 ## More
 
-- [How it works](docs/details.md): host settings, data sources, Codex wrapper, usage sharing, guard hooks, languages
+- [How it works](docs/details.md): host settings, data sources, Codex and agy wrappers, usage sharing, guard hooks, languages
 - [Security](SECURITY.md)
 
 ## Development

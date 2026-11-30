@@ -1,7 +1,6 @@
-use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
-use crate::agy::{Group, Groups};
+use crate::agy::{Groups, quota as agy};
 use crate::i18n::labels;
 use crate::render::style::{Cell, Frame, Gauge, LABEL, SOFT, duration, heat, paint, title};
 use crate::render::terminal::caps;
@@ -26,8 +25,6 @@ pub struct Quota {
     changed_at: Option<u64>,
 }
 
-type Windows<'a> = Vec<(u64, Option<&'a payload::Quota>)>;
-
 pub fn read(payload: &Payload, now: u64, session: &mut Session, groups: Option<&Groups>) -> Vec<Quota> {
     let mut quota = |label, pct: Option<f64>, resets_at: Option<u64>, window, show_reset, paused| {
         let (pct, resets_at) = match resets_at {
@@ -49,24 +46,14 @@ pub fn read(payload: &Payload, now: u64, session: &mut Session, groups: Option<&
             ]
         }
         Host::Agy => {
-            let quotas = payload.quota.as_ref();
-            let model = payload
-                .model
-                .as_ref()
-                .map(|m| {
-                    [m.id.as_deref(), m.display_name.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ")
-                })
-                .unwrap_or_default();
+            let model = agy::model_name(payload);
             let used = payload::Quota::used;
             let resets = |q: &payload::Quota| q.resets_at(now);
             let empty = BTreeMap::new();
-            let all = quotas.unwrap_or(&empty);
-            let windows = match groups.and_then(|groups| groups.group_for(&model)) {
-                Some(group) => official_windows(all, group),
-                None => family_windows(all, &model),
-            };
+            let all = payload.quota.as_ref().unwrap_or(&empty);
+            let windows = agy::windows(all, &model, groups);
             if windows.is_empty() {
-                let current = quotas.and_then(|q| pick(q, &model));
+                let current = agy::pick(all, &model);
                 vec![quota(labels().quota, current.and_then(used), current.and_then(resets), None, true, false)]
             } else {
                 [(true, labels().session, FIVE_HOURS_MS), (false, labels().week, SEVEN_DAYS_MS)]
@@ -95,59 +82,6 @@ fn used(window: Option<&payload::Window>) -> Option<f64> {
 
 fn resets_at(window: Option<&payload::Window>) -> Option<u64> {
     window?.resets_at.map(|s| (s * 1000.0) as u64)
-}
-
-fn window_span(window: &str) -> Option<u64> {
-    match window {
-        "weekly" => Some(SEVEN_DAYS_MS),
-        "daily" => Some(DAY_MS),
-        hours => hours.strip_suffix('h')?.parse::<u64>().ok().map(|h| h * 3_600_000),
-    }
-}
-
-fn official_windows<'a>(quotas: &'a BTreeMap<String, payload::Quota>, group: &Group) -> Windows<'a> {
-    group.buckets.iter().filter_map(|bucket| Some((window_span(&bucket.window)?, quotas.get(&bucket.id)))).collect()
-}
-
-fn family_windows<'a>(quotas: &'a BTreeMap<String, payload::Quota>, model: &str) -> Windows<'a> {
-    let entries: Vec<(&str, u64, &payload::Quota)> = quotas
-        .iter()
-        .filter_map(|(key, q)| {
-            let (family, window) = key.rsplit_once('-')?;
-            Some((family, window_span(window)?, q))
-        })
-        .collect();
-    let model = model.to_ascii_lowercase();
-    let model: Vec<&str> = model.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let fit = |family: &str| {
-        let parts = family.split('-').count();
-        let hits = family.split('-').filter(|part| model.contains(&part.to_ascii_lowercase().as_str())).count();
-        (hits, parts - hits)
-    };
-    let families = || entries.iter().map(|(family, ..)| *family);
-    let Some(family) = families()
-        .filter(|family| fit(family).0 > 0)
-        .min_by_key(|family| {
-            let (hits, misses) = fit(family);
-            (Reverse(hits), misses)
-        })
-        .or_else(|| families().find(|family| family.chars().any(|c| c.is_ascii_digit())))
-        .or_else(|| families().next())
-    else {
-        return Vec::new();
-    };
-    let mut windows: Windows<'a> =
-        entries.into_iter().filter(|(f, ..)| *f == family).map(|(_, span, q)| (span, Some(q))).collect();
-    windows.sort_by_key(|(span, _)| *span);
-    windows
-}
-
-fn pick<'a>(quotas: &'a BTreeMap<String, payload::Quota>, model_id: &str) -> Option<&'a payload::Quota> {
-    let known = || {
-        quotas.iter().filter(|(_, q)| !q.disabled).filter_map(|(key, q)| Some((key.as_str(), q, q.remaining_fraction?)))
-    };
-    let matches = |key: &str| !model_id.is_empty() && (key.contains(model_id) || model_id.contains(key));
-    known().find(|(key, ..)| matches(key)).or_else(|| known().min_by(|a, b| a.2.total_cmp(&b.2))).map(|(_, q, _)| q)
 }
 
 impl Quota {
@@ -192,6 +126,7 @@ impl Quota {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agy::Group;
     use crate::render::style::strip;
     use crate::shared::payload::parse;
 

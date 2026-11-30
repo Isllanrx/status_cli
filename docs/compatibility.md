@@ -1,8 +1,8 @@
 # Host compatibility
 
 What status_cli depends on in each host, where the host defines it, and what to re-check when a host updates.
-Verified on 2026-11-25 against Claude Code (CHANGELOG 2.1.332, `anthropics/claude-code` at `a5e8375`), Antigravity
-CLI 1.5.17 (`google-antigravity/antigravity-cli` at `279437d`) and Codex CLI 0.166.0 (`openai/codex` at `5148e3d6`).
+Verified on 2026-11-30 against Claude Code (CHANGELOG 2.1.332, `anthropics/claude-code` at `28dadce`), Antigravity
+CLI (CHANGELOG 1.5.20, `google-antigravity/antigravity-cli` at `461050d`) and Codex CLI (`openai/codex` at `945cf140`).
 Keep shallow clones of the three repositories side by side in one folder. Claude Code and agy publish only a
 CHANGELOG and examples, so their documentation is the contract; Codex is open source and `codex-rs` is the contract.
 
@@ -17,13 +17,14 @@ Docs: [statusline](https://code.claude.com/docs/en/statusline.md), [model-config
 | `session_id` | statusline "Available data"; stable per session, new after `/clear` | per-session state and shared usage source |
 | `model.id`, `model.display_name` | documented fields; the display format is not | `short_name` keeps words before `(`; `model.id` keys `modelSettings` |
 | `effort.level`, `fast_mode` | documented; `effort` absent for models without levels | badge only |
-| `rate_limits.five_hour`/`seven_day` `used_percentage`, `resets_at` (epoch seconds) | documented; only on subscription plans, after the first reply; removed after `resets_at` | `Sessão`/`Semana`; a millisecond `resets_at` is converted |
+| `rate_limits.five_hour`/`seven_day` `used_percentage`, `resets_at` (epoch seconds) | documented; only on subscription plans, after the first reply; "Claude Code drops a window once its `resets_at` time passes" | `Sessão`/`Semana`; a millisecond `resets_at` is converted; the shared store keeps a dropped window as 0% |
 | `context_window.used_percentage`, `context_window_size` | measured against the full model window, not the compact threshold | `Compactar` rebuilds the threshold |
 | `cost.total_duration_ms` | "accumulates across resumes and doesn't include time while the session isn't running" | `Tempo` caps it by the age of the parent `claude` process (Windows, Linux) |
 | `workspace.project_dir` | documented | project `.claude/settings*.json` lookup |
 | `COLUMNS` env | width for the script; the payload has no width | layout; status_cli keeps 8 columns spare (docs ask for 4) |
 | triggers | start/resume, new assistant message, `/compact`, permission mode, vim, `refreshInterval` (≥ 1 s), `resets_at`; 300 ms debounce, a new trigger cancels a running script | the clock relies on `refreshInterval: 1` |
 | auto-compact | `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (100k–1M, below clamps to 100k, above to 1M, unparsable ignored) > `--autocompact` > `/autocompact` (`modelSettings[model].autoCompactWindow`) > `autoCompactWindow`; threshold = window − 33k | `--autocompact` and `--settings` can't be seen from the status line |
+| `autoContinueAtUsageLimit` | 2.1.234, on by default; `Notification` `quota_auto_resume_fired`/`_stale`/`_disabled` | status_cli does nothing for Claude: the resume is native |
 | guard hook | `UserPromptSubmit` and `PreToolUse` (`Agent|Task|Workflow`); `hookSpecificOutput.additionalContext` ≤ 10 000 chars; a timeout drops the context; exit 2 blocks | `status_cli guard` always exits 0 |
 
 Not read and safe to ignore: `session_name`, `prompt_cache`, `thinking`, `rate_limits.spend_limit`, `worktree`,
@@ -44,6 +45,14 @@ https://antigravity.google/docs/cli/.
 | bucket ids `gemini-5h`, `gemini-weekly`, `3p-5h`, `3p-weekly` (`gemini-argon-wtu-weekly` on some plans) | not documented; differ by plan | an unknown id refreshes the groups |
 | process tree `status_cli ← cmd.exe ← agy.exe` | single native `%LOCALAPPDATA%\agy\bin\agy.exe` | `Tempo`; fallback: newest `~/.gemini/antigravity-cli/log/cli-*.log` naming the conversation, then the transcript's first `created_at` |
 | `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl` | path documented by hooks | clock fallback |
+| `--settings <json>` | CLI flag, settings.json keys for this session only, merged over the user's settings (verified: MCP servers and plugins still load) | the wrapper's status line feed |
+| status line environment | the command inherits agy's environment (verified with a probe: `STATUS_CLI_AGY_FEED`, `STATUS_CLI_IN_AGY` and `PATH` arrive); a bare command name may not resolve through the inherited `PATH` | the wrapper passes its own absolute path, unquoted on Windows (`cmd /c` from Go quotes it) |
+| `agent_state` | `idle`, `working`, `tool_use`, `reviewing`, `authenticating`, `initializing`, `error` (strings in the binary) | auto-resume arms when a `working`/`tool_use` turn ends with a spent bucket |
+| `banked_resets` (`claimable`, `claimable_count`) | JSON tags in the binary, not documented | no typing while a reset is claimable |
+| quota reset card | `model.(*quotaResetCard).update` (Ghidra, agy 1.5.20): `y`/Enter start `startClaim`, `n`/Escape dismiss; visible only when idle with a quota-exhausted error and a claimable reset | typed input could redeem a banked reset |
+| status line trigger | `store.(*Manager).triggerStatusLineUpdate` is called only from `Manager.notify` (state changes); no timer | the wrapper redraws every 250 ms itself |
+| `Stop` hook | not fired after a 429 quota error (0 of 19 in the local logs) | why the resume lives in the wrapper, not in a hook |
+| subcommands | `agy --help`: `acp`, `agent(s)`, `changelog`, `conversations`, `help`, `install`, `mcp`, `mic-serve`, `models`, `plugin(s)`, `remote-control`, `update` | keep `SUBCOMMANDS` in `src/agy/launch.rs` in sync |
 | plugin `~/.gemini/config/plugins/status_cli/{plugin.json,hooks.json}` (`SessionStart`, `PreInvocation`) | documented; hooks in settings.json are not loaded | guard; `agy plugin validate` warns that the name is not kebab-case |
 
 ## Codex CLI
@@ -58,6 +67,8 @@ Source: `codex-rs` in the clone.
 | `turn_context.payload` `model`, `effort` | `TurnContextItem`, once per user turn | model before the next turn |
 | `event_msg` `thread_settings_applied` → `thread_settings.model`, `.reasoning_effort` | `ThreadSettingsAppliedEvent`, written on `/model`, effort change and resume | immediate model switch |
 | `event_msg` `token_count` → `info.last_token_usage.total_tokens`, `info.model_context_window`, `rate_limits.{limit_id, primary, secondary}.{used_percent, window_minutes, resets_at}` | `TokenCountEvent`, `RateLimitSnapshot`; `limit_id` defaults to `codex` | context and limits; a 30-day free-plan window shows as `Semana` |
+| `event_msg` `task_started`/`task_complete` (`turn_*` aliases), `turn_aborted`; `task_complete.error.codex_error_info` = `usage_limit_exceeded` | `TurnCompleteEvent.error`, `CodexErrorInfo` (snake_case), persisted by `rollout/src/policy.rs`; the standalone `error` event is not persisted | wrapper auto-resume after the reset |
+| composer Enter vs paste burst | `tui/src/bottom_pane/paste_burst.rs`: Enter within 120 ms of a fast-typed burst becomes a newline (idle flush 60 ms on Windows) | the wrapper waits 300 ms before Enter |
 | context % (12k baseline) | `tui/src/token_usage.rs`, `protocol.rs` `BASELINE_TOKENS` | `Contexto` |
 | `models_cache.json` `models[].slug, context_window, max_context_window, effective_context_window_percent` | `models-manager` | context window fallback |
 | `config.toml` `model`, `model_reasoning_effort`, `model_context_window`, `[tui] status_line` | `config/src/config_toml.rs`, `types.rs`; `[]` or missing brings the native footer back | line before the first message; `["raw-output"]` keeps the footer empty |

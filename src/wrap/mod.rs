@@ -3,26 +3,35 @@ mod input;
 mod stream;
 
 use std::error::Error;
+use std::ffi::OsString;
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::terminal;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
 use stream::{STATUS_ROWS, Stream};
 
-use super::launch::Launch;
 use crate::shared::telemetry;
 
 const MIN_ROWS: u16 = STATUS_ROWS + 2;
 const TICK: Duration = Duration::from_millis(250);
 const QUIET: Duration = Duration::from_millis(30);
 const DRAIN: Duration = Duration::from_millis(60);
+const SUBMIT_DELAY: Duration = Duration::from_millis(300);
+
+type Writer = Mutex<Box<dyn Write + Send>>;
+
+pub struct Launch {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, OsString)>,
+}
 
 enum Event {
     Output(Vec<u8>),
@@ -30,12 +39,16 @@ enum Event {
     Exit(u32),
 }
 
-pub fn run(launch: &Launch, mut status: impl FnMut(usize) -> String) -> Result<i32, Box<dyn Error>> {
+pub fn run(
+    launch: &Launch,
+    resume_prompt: &'static str,
+    mut status: impl FnMut(usize) -> (String, Option<u64>),
+) -> Result<i32, Box<dyn Error>> {
     let Launch { program, args, env } = launch;
     let direct = || -> Result<i32, Box<dyn Error>> {
         Ok(Command::new(program).args(args).envs(env.iter().cloned()).status()?.code().unwrap_or(1))
     };
-    let size = telemetry::logged("codex.terminal", terminal::size()).filter(|(_, rows)| *rows >= MIN_ROWS);
+    let size = telemetry::logged("wrap.terminal", terminal::size()).filter(|(_, rows)| *rows >= MIN_ROWS);
     let Some((cols, rows)) = size.filter(|_| io::stdin().is_terminal() && io::stdout().is_terminal()) else {
         return direct();
     };
@@ -80,17 +93,36 @@ pub fn run(launch: &Launch, mut status: impl FnMut(usize) -> String) -> Result<i
     });
     let status_row = Arc::new(AtomicU16::new(*stream.status_rows().start()));
     let input_row = Arc::clone(&status_row);
-    let mut writer = pair.master.take_writer()?;
+    let writer: Arc<Writer> = Arc::new(Mutex::new(pair.master.take_writer()?));
+    let last_key = Arc::new(AtomicU64::new(0));
+    let (keys_writer, typed) = (Arc::clone(&writer), Arc::clone(&last_key));
     thread::spawn(move || {
         let mut buffer = [0u8; 4096];
         let mut stdin = io::stdin().lock();
         while let Ok(read @ 1..) = stdin.read(&mut buffer) {
+            if input::is_typing(&buffer[..read]) {
+                typed.store(epoch_millis(), Ordering::Relaxed);
+            }
             let keys = input::drop_status_row_mouse(&buffer[..read], input_row.load(Ordering::Relaxed));
-            if writer.write_all(&keys).and_then(|_| writer.flush()).is_err() {
+            if send(&keys_writer, &keys).is_err() {
                 break;
             }
         }
     });
+    let mut resumed = None;
+    let resume = |limited_at: u64| {
+        if resumed.replace(limited_at) == Some(limited_at) || last_key.load(Ordering::Relaxed) > limited_at {
+            return;
+        }
+        let writer = Arc::clone(&writer);
+        thread::spawn(move || {
+            let typed = send(&writer, resume_prompt.as_bytes()).and_then(|()| {
+                thread::sleep(SUBMIT_DELAY);
+                send(&writer, b"\r")
+            });
+            telemetry::logged("wrap.resume", typed);
+        });
+    };
     let ticks = sender.clone();
     thread::spawn(move || {
         while ticks.send(Event::Tick).is_ok() {
@@ -98,14 +130,21 @@ pub fn run(launch: &Launch, mut status: impl FnMut(usize) -> String) -> Result<i
         }
     });
     thread::spawn(move || {
-        let code = telemetry::logged("codex.child", child.wait()).map_or(1, |status| status.exit_code());
+        let code = telemetry::logged("wrap.child", child.wait()).map_or(1, |status| status.exit_code());
         let _ = sender.send(Event::Exit(code));
     });
 
-    let code = pump(&events, &mut stream, &mut stdout, &mut status, |cols, rows| {
-        status_row.store(rows - STATUS_ROWS + 1, Ordering::Relaxed);
-        telemetry::logged("codex.pty", pair.master.resize(pty_size(cols, rows)));
-    });
+    let code = pump(
+        &events,
+        &mut stream,
+        &mut stdout,
+        &mut status,
+        |cols, rows| {
+            status_row.store(rows - STATUS_ROWS + 1, Ordering::Relaxed);
+            telemetry::logged("wrap.pty", pair.master.resize(pty_size(cols, rows)));
+        },
+        resume,
+    );
     stdout.write_all(&stream.release())?;
     stdout.flush()?;
     drop(console);
@@ -116,10 +155,18 @@ fn pump(
     events: &Receiver<Event>,
     stream: &mut Stream,
     stdout: &mut impl Write,
-    status: &mut impl FnMut(usize) -> String,
+    status: &mut impl FnMut(usize) -> (String, Option<u64>),
     mut resize: impl FnMut(u16, u16),
+    mut resume: impl FnMut(u64),
 ) -> u32 {
-    let mut line = status(stream.cols as usize);
+    let mut frame = |cols: u16| {
+        let (line, due) = status(cols as usize);
+        if let Some(limited_at) = due {
+            resume(limited_at);
+        }
+        line
+    };
+    let mut line = frame(stream.cols);
     let mut exit = None;
     let mut dirty = true;
     let mut awaiting_redraw = false;
@@ -127,21 +174,21 @@ fn pump(
     loop {
         match events.recv_timeout(if exit.is_some() { DRAIN } else { QUIET }) {
             Ok(Event::Output(bytes)) => {
-                telemetry::logged("codex.stdout", stdout.write_all(&stream.child_output(&bytes)));
+                telemetry::logged("wrap.stdout", stdout.write_all(&stream.child_output(&bytes)));
                 last_output = Instant::now();
                 awaiting_redraw = false;
                 dirty = true;
             }
             Ok(Event::Tick) => {
-                if let Some((cols, rows)) = telemetry::logged("codex.terminal", terminal::size())
+                if let Some((cols, rows)) = telemetry::logged("wrap.terminal", terminal::size())
                     && rows >= MIN_ROWS
                     && (cols, rows) != (stream.cols, stream.rows)
                 {
-                    telemetry::logged("codex.stdout", stdout.write_all(&stream.resize(cols, rows)));
+                    telemetry::logged("wrap.stdout", stdout.write_all(&stream.resize(cols, rows)));
                     resize(cols, rows);
                     awaiting_redraw = true;
                 }
-                line = status(stream.cols as usize);
+                line = frame(stream.cols);
                 dirty = true;
             }
             Ok(Event::Exit(code)) => exit = Some(code),
@@ -150,13 +197,22 @@ fn pump(
             Err(RecvTimeoutError::Disconnected) => return exit.unwrap_or(1),
         }
         if dirty && !awaiting_redraw && last_output.elapsed() >= QUIET && stream.can_draw() {
-            telemetry::logged("codex.stdout", stdout.write_all(&stream.status(&line)));
+            telemetry::logged("wrap.stdout", stdout.write_all(&stream.status(&line)));
             dirty = false;
         }
-        telemetry::logged("codex.stdout", stdout.flush());
+        telemetry::logged("wrap.stdout", stdout.flush());
     }
 }
 
 fn pty_size(cols: u16, rows: u16) -> PtySize {
     PtySize { rows: rows - STATUS_ROWS, cols, pixel_width: 0, pixel_height: 0 }
+}
+
+fn send(writer: &Writer, bytes: &[u8]) -> io::Result<()> {
+    let mut writer = writer.lock().map_err(|_| io::Error::other("PTY writer lock poisoned"))?;
+    writer.write_all(bytes).and_then(|()| writer.flush())
+}
+
+fn epoch_millis() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }

@@ -21,9 +21,23 @@ fn sgr_mouse_on_row(data: &[u8], first_status_row: u16) -> Option<usize> {
     (row >= first_status_row && numbers.next().is_none()).then_some(3 + end + 1)
 }
 
+pub fn is_typing(data: &[u8]) -> bool {
+    data.first() != Some(&0x1b) || data.starts_with(b"\x1b[200~")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_reports_are_not_typing_but_keys_and_pastes_are() {
+        assert!(is_typing(b"a"));
+        assert!(is_typing(b"\r"));
+        assert!(is_typing(b"\x1b[200~draft\x1b[201~"));
+        assert!(!is_typing(b"\x1b[I"));
+        assert!(!is_typing(b"\x1b[O"));
+        assert!(!is_typing(b"\x1b[12;40R"));
+    }
 
     #[test]
     fn clicks_on_the_status_row_never_reach_the_child() {

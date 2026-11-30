@@ -7,6 +7,7 @@ mod render;
 mod shared;
 mod statusline;
 mod usage;
+mod wrap;
 
 use std::env;
 use std::error::Error;
@@ -16,7 +17,6 @@ use std::process::{Command, ExitStatus};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use codex::wrap;
 use install::{setup, update};
 use render::style;
 use shared::cache_dir;
@@ -34,8 +34,8 @@ fn main() {
     let invoked_as = env::args_os()
         .next()
         .and_then(|arg| PathBuf::from(arg).file_stem().map(|stem| stem.to_string_lossy().to_ascii_lowercase()));
-    if invoked_as.as_deref() == Some("codex") {
-        return run_shim(env::args().skip(1).collect());
+    if let Some(name @ ("codex" | "agy")) = invoked_as.as_deref() {
+        return run_shim(name, env::args().skip(1).collect());
     }
     match env::args().nth(1).as_deref() {
         Some("setup") => return run_setup(),
@@ -60,6 +60,9 @@ fn main() {
                 std::process::exit(1);
             }
         },
+        Some("agy") => {
+            return run_agy(env::args().skip(2).collect(), env::var_os(codex::SHIM_VAR).map(PathBuf::from));
+        }
         Some("codex") => {
             return run_codex(env::args().skip(2).collect(), env::var_os(codex::SHIM_VAR).map(PathBuf::from));
         }
@@ -78,12 +81,20 @@ fn main() {
     }
     let mut timer = Timer::start();
     let now = now_millis();
+    let mut raw = None;
     let payload = read_input().and_then(|input| {
         timer.mark("stdin");
         let payload = parse(&input);
         timer.mark("parse");
+        raw = Some(input);
         payload
     });
+    if let (Ok(key), Ok(payload), Some(input)) = (env::var(agy::FEED_VAR), &payload, &raw)
+        && payload.host() == Host::Agy
+    {
+        telemetry::logged("agy.feed", agy::store_feed(&cache_dir(), &key, input));
+        return print!("{}", PAD_CHARS[0]);
+    }
     let output = match &payload {
         Ok(payload) => {
             let session = Session::open(&cache_dir(), payload.session_key().as_deref(), now);
@@ -123,22 +134,32 @@ fn main() {
     }
 }
 
-fn run_shim(args: Vec<String>) {
+fn run_shim(name: &str, args: Vec<String>) {
     let shim = telemetry::logged("shim", env::current_exe()).and_then(|exe| exe.parent().map(Path::to_path_buf));
-    if env::var_os(codex::GUARD_VAR).is_some() || env::var_os(codex::SHIM_VAR).is_some() {
-        let launch = codex::command(&args, shim.as_deref());
-        let status = Command::new(&launch.program).args(&launch.args).envs(launch.env.iter().cloned()).status();
+    let (guard, launch) = match name {
+        "agy" => (agy::GUARD_VAR, agy::command(&args, shim.as_deref(), None)),
+        _ => (codex::GUARD_VAR, codex::command(&args, shim.as_deref())),
+    };
+    if env::var_os(guard).is_some() || env::var_os(codex::SHIM_VAR).is_some() {
+        let status = Command::new(&launch.program)
+            .args(&launch.args)
+            .envs(launch.env.iter().cloned())
+            .env_remove(agy::FEED_VAR)
+            .status();
         exit_with(status, &launch.program);
     }
     if let Some(dir) = &shim
         && let Some(exe) = codex::installed_status_cli(dir)
     {
-        let forwarded = Command::new(&exe).arg("codex").args(&args).env(codex::SHIM_VAR, dir).status();
+        let forwarded = Command::new(&exe).arg(name).args(&args).env(codex::SHIM_VAR, dir).status();
         if let Some(status) = telemetry::logged("shim.forward", forwarded) {
             std::process::exit(status.code().unwrap_or(1));
         }
     }
-    run_codex(args, shim)
+    match name {
+        "agy" => run_agy(args, shim),
+        _ => run_codex(args, shim),
+    }
 }
 
 fn exit_with(status: io::Result<ExitStatus>, program: &str) -> ! {
@@ -165,38 +186,31 @@ fn run_codex(args: Vec<String>, shim: Option<PathBuf>) {
         Ok(cwd) if launching => codex::Reader::for_launch(now_millis(), cwd),
         _ => codex::Reader::latest(),
     };
-    let mut session: Option<(Option<String>, Session)> = None;
-    let mut render = move |columns: Option<usize>| -> String {
+    let mut sessions: Sessions = None;
+    let auto_resume = env::var_os(codex::NO_AUTO_RESUME_VAR).is_none();
+    let mut render = move |columns: Option<usize>| -> (String, Option<u64>) {
         let now = now_millis();
         let mut payload = match reader.read(now) {
             Ok(payload) => payload,
             Err(err) => {
                 telemetry::error("codex.reader", &err);
-                return format!("status_cli: {err}");
+                return (format!("status_cli: {err}"), None);
             }
         };
         payload.terminal_width = columns;
         let payload = payload.validated();
-        let key = payload.session_key();
-        if session.as_ref().is_none_or(|(open, _)| *open != key) {
-            session = Some((key.clone(), Session::open(&cache_dir(), key.as_deref(), now)));
-        }
-        let Some((_, state)) = session.as_mut() else { return String::new() };
-        state.advance(now);
-        let output = line(&payload, now, state).render(now);
-        state.save();
-        output
+        (frame(&payload, now, &mut sessions), codex::resume_due(&payload, now).filter(|_| auto_resume))
     };
     let terminal_width = || terminal_size::terminal_size().map(|(width, _)| width.0 as usize);
 
     if once {
-        println!("{}", render(terminal_width()));
+        println!("{}", render(terminal_width()).0);
         return;
     }
     if watch {
         loop {
             let mut stdout = io::stdout().lock();
-            let frame = render(terminal_width());
+            let (frame, _) = render(terminal_width());
             let (status, credit) = frame.split_once('\n').unwrap_or((&frame, ""));
             let written = write!(stdout, "\r\x1b[2K{status}\n\r\x1b[2K{credit}\x1b[1A\r").and_then(|()| stdout.flush());
             telemetry::logged("codex.watch", written);
@@ -204,11 +218,61 @@ fn run_codex(args: Vec<String>, shim: Option<PathBuf>) {
             thread::sleep(Duration::from_millis(1000 - now_millis() % 1000));
         }
     }
-    match wrap::run(&launch, |columns| render(Some(columns))) {
+    let code = wrap::run(&launch, codex::RESUME_PROMPT, |columns| render(Some(columns)));
+    exit_wrapped(code, &launch.program)
+}
+
+fn run_agy(args: Vec<String>, shim: Option<PathBuf>) {
+    if !agy::interactive(&args) {
+        let launch = agy::command(&args, shim.as_deref(), None);
+        let status = Command::new(&launch.program)
+            .args(&launch.args)
+            .envs(launch.env.iter().cloned())
+            .env_remove(agy::FEED_VAR)
+            .status();
+        exit_with(status, &launch.program);
+    }
+    let key = std::process::id().to_string();
+    let Some(file) = agy::feed_file(&cache_dir(), &key) else { return };
+    let exe = match env::current_exe() {
+        Ok(exe) => exe,
+        Err(err) => exit_wrapped(Err(err.into()), "status_cli"),
+    };
+    let launch = agy::command(&args, shim.as_deref(), Some((&key, &exe)));
+    let mut feed = agy::Feed::new(file);
+    let mut sessions: Sessions = None;
+    let auto_resume = env::var_os(codex::NO_AUTO_RESUME_VAR).is_none();
+    let code = wrap::run(&launch, agy::RESUME_PROMPT, |columns| {
+        let now = now_millis();
+        let mut payload = feed.read(now).unwrap_or_else(agy::waiting);
+        payload.terminal_width = Some(columns);
+        let due = feed.resume_due(&payload, now, agy_groups(&payload, now).as_ref()).filter(|_| auto_resume);
+        (frame(&payload, now, &mut sessions), due)
+    });
+    feed.remove();
+    exit_wrapped(code, &launch.program)
+}
+
+type Sessions = Option<(Option<String>, Session)>;
+
+fn frame(payload: &Payload, now: u64, sessions: &mut Sessions) -> String {
+    let key = payload.session_key();
+    if sessions.as_ref().is_none_or(|(open, _)| *open != key) {
+        *sessions = Some((key.clone(), Session::open(&cache_dir(), key.as_deref(), now)));
+    }
+    let Some((_, state)) = sessions.as_mut() else { return String::new() };
+    state.advance(now);
+    let output = line(payload, now, state).render(now);
+    state.save();
+    output
+}
+
+fn exit_wrapped(code: Result<i32, Box<dyn Error>>, program: &str) -> ! {
+    match code {
         Ok(code) => std::process::exit(code),
         Err(err) => {
-            telemetry::error("codex.wrap", format_args!("{}: {err}", launch.program));
-            eprintln!("status_cli: could not start {}: {err}", launch.program);
+            telemetry::error("wrap", format_args!("{program}: {err}"));
+            eprintln!("status_cli: could not start {program}: {err}");
             std::process::exit(1);
         }
     }
