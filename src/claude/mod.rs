@@ -1,3 +1,5 @@
+pub mod usage;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -112,7 +114,7 @@ fn managed_dir() -> PathBuf {
     })
 }
 
-fn user_dir() -> Option<PathBuf> {
+pub fn user_dir() -> Option<PathBuf> {
     env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from).or_else(|| {
         let home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))?;
         Some(PathBuf::from(home).join(".claude"))

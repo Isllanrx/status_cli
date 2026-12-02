@@ -3,6 +3,7 @@ pub mod quota;
 
 pub use launch::{FEED_VAR, Feed, GUARD_VAR, RESUME_PROMPT, command, feed_file, interactive, store_feed, waiting};
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::Read;
@@ -14,13 +15,12 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::shared::hidden;
+use crate::shared::payload::{Payload, Quota};
 use crate::shared::state::write_atomic;
 use crate::shared::telemetry;
 
 const FILE: &str = "agy-quota-groups.json";
-const LOCK: &str = "agy-quota-groups.lock";
-const REFRESH_MS: u64 = 3_600_000;
-const RETRY_MS: u64 = 600_000;
 const TIMEOUT: Duration = Duration::from_secs(60);
 const MODELS_PREFIX: &str = "Models within this group:";
 
@@ -66,27 +66,14 @@ impl Groups {
             .max_by_key(|(score, _)| *score)
             .map(|(_, group)| group)
     }
-
-    fn knows(&self, bucket: &str) -> bool {
-        self.groups.iter().flat_map(|group| &group.buckets).any(|known| known.id == bucket)
-    }
 }
 
-pub fn load<'a>(dir: &Path, buckets: impl IntoIterator<Item = &'a str>, now: u64) -> Option<Groups> {
-    let cached: Option<Groups> = telemetry::read_json("agy.groups", &dir.join(FILE));
-    let mut buckets = buckets.into_iter();
-    let stale = match &cached {
-        None => true,
-        Some(groups) => now.saturating_sub(groups.fetched_at) > REFRESH_MS || buckets.any(|id| !groups.knows(id)),
-    };
-    if stale {
-        refresh_in_background(dir, now);
-    }
-    cached
+pub fn load(dir: &Path) -> Option<Groups> {
+    telemetry::read_json("agy.groups", &dir.join(FILE))
 }
 
-pub fn refresh(dir: &Path, now: u64) -> Result<String, String> {
-    let mut child = Command::new("agy")
+pub fn refresh(dir: &Path, now: u64) -> Result<Payload, String> {
+    let mut child = hidden(Command::new("agy"))
         .args(["-p", "/usage", "--output-format", "json"])
         .current_dir(env::temp_dir())
         .stdin(Stdio::null())
@@ -103,7 +90,19 @@ pub fn refresh(dir: &Path, now: u64) -> Result<String, String> {
     let json = serde_json::to_vec(&groups).map_err(|err| err.to_string())?;
     fs::create_dir_all(dir).map_err(|err| err.to_string())?;
     write_atomic(&dir.join(FILE), &json).map_err(|err| err.to_string())?;
-    Ok(format!("agy quota groups: {}", groups.groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>().join(", ")))
+    Ok(quotas(&value))
+}
+
+fn quotas(value: &Value) -> Payload {
+    let quota: BTreeMap<String, Quota> = value["command"]["data"]["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|group| group["buckets"].as_array())
+        .flatten()
+        .filter_map(|bucket| Some((bucket["id"].as_str()?.to_owned(), Quota::deserialize(bucket).ok()?)))
+        .collect();
+    Payload { product: Some("antigravity".to_owned()), quota: Some(quota), ..Payload::default() }.validated()
 }
 
 fn collect(child: &mut Child) -> Result<Vec<u8>, String> {
@@ -162,27 +161,6 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn refresh_in_background(dir: &Path, now: u64) {
-    let lock = dir.join(LOCK);
-    let recent = telemetry::read_optional("agy.lock", &lock)
-        .and_then(|bytes| String::from_utf8_lossy(&bytes).trim().parse::<u64>().ok())
-        .is_some_and(|at| now.saturating_sub(at) < RETRY_MS);
-    if recent {
-        return;
-    }
-    let stamped = fs::create_dir_all(dir).and_then(|()| fs::write(&lock, now.to_string()));
-    if telemetry::logged("agy.lock", stamped.map_err(|err| format!("{}: {err}", lock.display()))).is_none() {
-        return;
-    }
-    let Some(exe) = telemetry::logged("agy.refresh", env::current_exe()) else { return };
-    let command = || {
-        let mut command = Command::new(&exe);
-        command.arg("agy-groups").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        command
-    };
-    crate::shared::spawn_detached("agy.refresh", command);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,9 +211,15 @@ mod tests {
     }
 
     #[test]
-    fn unknown_buckets_and_age_make_the_cache_stale() {
-        let groups = groups();
-        assert!(groups.knows("3p-5h"));
-        assert!(!groups.knows("gemini-ultra-5h"));
+    fn usage_buckets_become_quota_readings() {
+        let value: Value = serde_json::from_str(&USAGE.replace(
+            r#"{"id":"gemini-5h","window":"5h"}"#,
+            r#"{"id":"gemini-5h","window":"5h","remaining_fraction":0.25,"reset_time":"2026-12-02T18:38:47Z"}"#,
+        ))
+        .unwrap();
+        let quota = quotas(&value).quota.unwrap();
+        assert_eq!(quota["gemini-5h"].used(), Some(75.0));
+        assert_eq!(quota["gemini-5h"].resets_at(0), Some(1_796_236_727_000));
+        assert!(quota["3p-5h"].disabled);
     }
 }

@@ -25,6 +25,7 @@ Docs: [statusline](https://code.claude.com/docs/en/statusline.md), [model-config
 | triggers | start/resume, new assistant message, `/compact`, permission mode, vim, `refreshInterval` (≥ 1 s), `resets_at`; 300 ms debounce, a new trigger cancels a running script | the clock relies on `refreshInterval: 1` |
 | auto-compact | `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (100k–1M, below clamps to 100k, above to 1M, unparsable ignored) > `--autocompact` > `/autocompact` (`modelSettings[model].autoCompactWindow`) > `autoCompactWindow`; threshold = window − 33k | `--autocompact` and `--settings` can't be seen from the status line |
 | `autoContinueAtUsageLimit` | 2.1.234, on by default; `Notification` `quota_auto_resume_fired`/`_stale`/`_disabled` | status_cli does nothing for Claude: the resume is native |
+| `GET https://api.anthropic.com/api/oauth/usage` with `Authorization: Bearer <claudeAiOauth.accessToken>` and `anthropic-beta: oauth-2025-04-20` → `five_hour`/`seven_day` `{utilization (0–100), resets_at (ISO 8601 or null)}` | not documented: the call behind `/usage`; token in `.credentials.json` (`expiresAt` in ms) | live usage (`src/claude/usage.rs`); a failure leaves only the payload's readings |
 | guard hook | `UserPromptSubmit` and `PreToolUse` (`Agent|Task|Workflow`); `hookSpecificOutput.additionalContext` ≤ 10 000 chars; a timeout drops the context; exit 2 blocks | `status_cli guard` always exits 0 |
 
 Not read and safe to ignore: `session_name`, `prompt_cache`, `thinking`, `rate_limits.spend_limit`, `worktree`,
@@ -41,7 +42,7 @@ https://antigravity.google/docs/cli/.
 | `product` = `antigravity`, `conversation_id` (= `session_id`, empty before the first conversation) | documented | host detection, state key `agy-<id>` |
 | `model.id`/`display_name`/`effort` | documented; `id` equals the display name (not a slug); `effort` only for models with levels | group matching, badge |
 | `quota.<bucket>` `remaining_fraction`, `reset_time`, `reset_in_seconds`, `disabled` | documented; also `remaining_amount` (not read); an unused window comes as `remaining_fraction: 1`, `reset_time: 1970-01-01T00:00:00Z` | `Sessão`/`Semana`; the 1970 sentinel clears the shared reading |
-| `agy -p /usage --output-format json` → `command.data.groups[].{name, description "Models within this group: …", buckets[].{id, window}}` | implied by CHANGELOG 1.1.11/1.2.15, not documented as JSON | bucket → group mapping; run it from PowerShell or `Command::new`, never Git Bash (MSYS rewrites `/usage` into a path and agy runs a real turn) |
+| `agy -p /usage --output-format json` → `command.data.groups[].{name, description "Models within this group: …", buckets[].{id, window, remaining_fraction, reset_time, disabled}}` | implied by CHANGELOG 1.1.11/1.2.15, not documented as JSON | bucket → group mapping and live usage; run it from PowerShell or `Command::new`, never Git Bash (MSYS rewrites `/usage` into a path and agy runs a real turn) |
 | bucket ids `gemini-5h`, `gemini-weekly`, `3p-5h`, `3p-weekly` (`gemini-argon-wtu-weekly` on some plans) | not documented; differ by plan | an unknown id refreshes the groups |
 | process tree `status_cli ← cmd.exe ← agy.exe` | single native `%LOCALAPPDATA%\agy\bin\agy.exe` | `Tempo`; fallback: newest `~/.gemini/antigravity-cli/log/cli-*.log` naming the conversation, then the transcript's first `created_at` |
 | `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl` | path documented by hooks | clock fallback |
@@ -68,6 +69,7 @@ Source: `codex-rs` in the clone.
 | `event_msg` `thread_settings_applied` → `thread_settings.model`, `.reasoning_effort` | `ThreadSettingsAppliedEvent`, written on `/model`, effort change and resume | immediate model switch |
 | `event_msg` `token_count` → `info.last_token_usage.total_tokens`, `info.model_context_window`, `rate_limits.{limit_id, primary, secondary}.{used_percent, window_minutes, resets_at}` | `TokenCountEvent`, `RateLimitSnapshot`; `limit_id` defaults to `codex` | context and limits; a 30-day free-plan window shows as `Semana` |
 | `event_msg` `task_started`/`task_complete` (`turn_*` aliases), `turn_aborted`; `task_complete.error.codex_error_info` = `usage_limit_exceeded` | `TurnCompleteEvent.error`, `CodexErrorInfo` (snake_case), persisted by `rollout/src/policy.rs`; the standalone `error` event is not persisted | wrapper auto-resume after the reset |
+| `codex app-server` (stdio JSON-RPC): `initialize` `{clientInfo}`, `initialized`, `account/rateLimits/read` → `rateLimitsByLimitId.codex` / `rateLimits` `{primary, secondary}.{usedPercent, windowDurationMins, resetsAt}` | `app-server-protocol/src/protocol/common.rs`, `v2/account.rs` `GetAccountRateLimitsResponse` | live usage (`src/usage/live.rs`) |
 | composer Enter vs paste burst | `tui/src/bottom_pane/paste_burst.rs`: Enter within 120 ms of a fast-typed burst becomes a newline (idle flush 60 ms on Windows) | the wrapper waits 300 ms before Enter |
 | context % (12k baseline) | `tui/src/token_usage.rs`, `protocol.rs` `BASELINE_TOKENS` | `Contexto` |
 | `models_cache.json` `models[].slug, context_window, max_context_window, effective_context_window_percent` | `models-manager` | context window fallback |
@@ -88,6 +90,8 @@ Select-String -Path "$up\antigravity-cli\CHANGELOG.md" -Pattern 'status ?line|st
 agy -p /usage --output-format json
 Select-String -Path "$up\codex\codex-rs\protocol\src\protocol.rs" -Pattern 'pub enum SessionSource|pub struct SessionMeta|pub struct TurnContextItem|pub struct ThreadSettingsSnapshot|pub struct TokenUsageInfo|pub struct RateLimitSnapshot|BASELINE_TOKENS'
 Select-String -Path "$up\codex\codex-rs\cli\src\main.rs" -Pattern '^\s+[A-Z][A-Za-z]+\(' | Select-Object -First 60
+Select-String -Path "$up\codex\codex-rs\app-server-protocol\src\protocol\v2\account.rs" -Pattern 'pub struct GetAccountRateLimitsResponse|pub struct RateLimitWindow\b'
+status_cli usage-refresh claude; status_cli usage-refresh codex; status_cli usage-refresh agy
 status_cli doctor
 ```
 
@@ -95,7 +99,8 @@ status_cli doctor
 
 Then compare against `src/shared/payload.rs`, `src/agy/mod.rs`, `src/codex/` and run the dev_box suite. For a new
 agy or Claude Code payload field, capture a real payload into a temporary cache folder (set `LOCALAPPDATA` and
-`STATUS_CLI_NO_AUTO_UPDATE=1`) so the real usage store is never touched.
+`STATUS_CLI_NO_AUTO_UPDATE=1`) so the real usage store is never touched. `status_cli usage-refresh <host>` must print
+`<host> usage refreshed`; it writes into the cache folder, so run it with the same temporary `LOCALAPPDATA`.
 
 ## Known gaps
 

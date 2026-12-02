@@ -177,7 +177,7 @@ pub fn resume_due(payload: &Payload, now: u64) -> Option<u64> {
     (now >= reset + RESUME_GRACE_MS).then_some(limited_at)
 }
 
-fn rate_limits(limits: &Value) -> RateLimits {
+pub fn rate_limits(limits: &Value) -> RateLimits {
     let mut out = RateLimits::default();
     for (key, primary) in [("primary", true), ("secondary", false)] {
         let Some(window) = window(&limits[key]) else { continue };

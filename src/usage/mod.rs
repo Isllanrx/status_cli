@@ -1,4 +1,5 @@
 pub mod guard;
+pub mod live;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -32,18 +33,27 @@ struct Store {
 }
 
 pub fn share(dir: &Path, payload: &Payload, now: u64) -> Payload {
-    let path = file(dir, payload.host());
+    let merged = update(dir, payload.host(), payload.session_key(), payload, now);
+    let mut shared = payload.clone();
+    apply(&mut shared, &merged.shared, now);
+    shared
+}
+
+pub fn record(dir: &Path, host: Host, fetched: &Payload, now: u64) {
+    update(dir, host, Some(live::SOURCE.to_owned()), fetched, now);
+}
+
+fn update(dir: &Path, host: Host, source: Option<String>, payload: &Payload, now: u64) -> Store {
+    let path = file(dir, host);
     let stored: Store = telemetry::read_json("usage.load", &path).unwrap_or_default();
-    let merged = merge(&stored, payload.session_key(), readings(payload, now), now);
+    let merged = merge(&stored, source, readings(payload, now), now);
     if merged != stored
         && let Some(json) = telemetry::logged("usage.save", serde_json::to_vec(&merged))
     {
         let written = fs::create_dir_all(dir).and_then(|()| write_atomic(&path, &json));
         telemetry::logged("usage.save", written.map_err(|err| format!("{}: {err}", path.display())));
     }
-    let mut shared = payload.clone();
-    apply(&mut shared, &merged.shared, now);
-    shared
+    merged
 }
 
 fn file(dir: &Path, host: Host) -> PathBuf {
@@ -105,7 +115,7 @@ fn merge(stored: &Store, source: Option<String>, current: Readings, now: u64) ->
         let changed = previous.is_some() && last.is_none();
         if reading.resets_at == NOT_STARTED {
             if changed {
-                shared.remove(&key);
+                shared.insert(key.clone(), Reading { used: 0.0, resets_at: NOT_STARTED, changed_at: now });
             }
             reported.insert(key, last.copied().unwrap_or(reading));
             continue;
@@ -269,7 +279,7 @@ mod tests {
         let stored = store("old", "3p-weekly", reading(100.0, NOW + 3_600_000));
         let idle = reading(0.0, NOT_STARTED);
         let merged = merge(&stored, Some("new".to_owned()), one("3p-weekly", idle), NOW);
-        assert!(!merged.shared.contains_key("3p-weekly"));
+        assert_eq!(merged.shared["3p-weekly"], idle);
         let again = merge(&merged, Some("new".to_owned()), one("3p-weekly", idle), NOW);
         assert_eq!(again, merged);
         let used = reading(40.0, NOW + 3_600_000);

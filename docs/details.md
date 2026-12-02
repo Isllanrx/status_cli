@@ -215,18 +215,47 @@ every 250 ms, so the gauge falls to 0% with the usual 3-second transition right 
 command on agent state changes; through the agy wrapper the line is redrawn every 250 ms from the last payload, so
 the reset shows at once there too, while agy started without it shows the reset on its next state change. agy reports a
 window that hasn't started yet (a group nobody used this week) with `reset_time` `1970-01-01T00:00:00Z` and the whole
-quota left; when a session newly reports that, the shared reading for the bucket is dropped, so an old 100% from
-another conversation doesn't stick.
+quota left; when a session newly reports that, the shared reading for the bucket becomes a cleared 0% reading, so an
+old 100% from another conversation doesn't stick.
+
+### Live usage
+
+A host only learns about usage from its own API responses, so a reset the server applies on its own (an early or
+partial reset, a weekly limit refilled before `resets_at`) would stay hidden until the next reply. While a line is
+being drawn, status_cli therefore asks the host's own usage source every minute, in a detached
+`status_cli usage-refresh <host>` (one per host and machine, claimed through `live-<host>.stamp` in the cache folder;
+5 minutes after a failure or when there is nothing to read). The answer enters the shared file as the session `live`,
+so it wins like any session whose reading changed, and every open terminal (and the wrappers, which redraw every
+250 ms) shows it on the next frame:
+
+| Host | Source |
+| --- | --- |
+| Claude Code | `GET https://api.anthropic.com/api/oauth/usage` (what `/usage` shows), `five_hour`/`seven_day` `utilization` and `resets_at`; `resets_at: null` is a window that hasn't started (0%) |
+| Codex CLI | `codex app-server` over stdio: `initialize`, then `account/rateLimits/read`, bucket `codex` of `rateLimitsByLimitId` (or `rateLimits`); the server exits when its stdin closes |
+| agy | `agy -p /usage --output-format json`: each bucket's `remaining_fraction` and `reset_time`; the same call refreshes `agy-quota-groups.json` |
+
+Codex and agy authenticate through their own CLI; status_cli never sees a credential. Claude Code has no such command,
+so the Claude request uses the login Claude Code keeps in `.credentials.json` under `CLAUDE_CONFIG_DIR` (or
+`~/.claude`; on macOS it lives in the Keychain and the live read is skipped):
+
+- the token is read in the refresh process only, never stored, logged or written into an error;
+- it goes to curl through `--config -` on stdin, never on the command line where other processes could read it, and
+  only if it consists of token characters (`A-Z a-z 0-9 - . _ ~ + / =`), so it cannot inject curl options;
+- curl only speaks HTTPS (`--proto =https`), follows no redirect (`--max-redirs 0`) and gives up after 15 s;
+- an expired token is skipped: Claude Code renews it on its next request;
+- only the two percentages and reset times are kept.
+
+The endpoint is the one Claude Code's `/usage` calls and is not documented; if it changes, the request fails, the
+error goes to the error log every 5 minutes and the line keeps the host's own readings. `STATUS_CLI_NO_LIVE_USAGE`
+turns the live read off for every host. Child processes start without a console window on Windows.
 
 Model names and effort levels come straight from the host, so new models need no update. On agy, which bucket
 belongs to which model comes from agy itself: its status line payload only lists buckets by id, so status_cli keeps
 the groups that `agy -p "/usage" --output-format json` reports (for example "Gemini Models: Gemini Flash, Gemini Pro"
 with `gemini-5h` and `gemini-weekly`, "Claude and GPT models: Claude Opus, Claude Sonnet, GPT-OSS" with `3p-…`, and
 "Gemini 4 Argon" with only `gemini-argon-wtu-weekly`) in `agy-quota-groups.json` in the cache folder. That query costs
-no quota and starts no conversation, but takes 3 to 4 seconds, close to the 5 seconds agy gives the status line, so it
-runs as a detached `status_cli agy-groups` when the file is missing, older than an hour or lacks a bucket the payload
-shows, at most once every ten minutes (`agy-quota-groups.lock`), so a failing query or a bucket `/usage` never lists
-doesn't keep starting agy. The model is matched to the group whose listed model (or group name) has all its words in
+no quota and starts no conversation, but takes 3 to 7 seconds, more than agy gives the status line, so it runs in
+the minute-by-minute live refresh (see Live usage), which keeps both the groups and the quotas current. The model is matched to the group whose listed model (or group name) has all its words in
 the model name, or whose listed model contains every word of a short name such as `Orchestrator` (listed as
 `Orchestrator (Neon)`). Until the file exists, or for a model no group lists, the bucket
 prefix sharing the most words with the model name is used instead. agy always shows `sessão` and `semana`: a group
@@ -332,6 +361,7 @@ Everything works out of the box. These environment variables change the defaults
 | `NO_COLOR` | No colors |
 | `STATUS_CLI_LOG` | JSON Lines log with per-phase timings, host, model, effort and the rendered line |
 | `STATUS_CLI_NO_AUTO_UPDATE` | No hourly background update check |
+| `STATUS_CLI_NO_LIVE_USAGE` | No background usage read (see Live usage): only what the hosts report |
 | `STATUS_CLI_NO_AUTO_RESUME` | The Codex and agy wrappers do not continue a turn stopped by the usage limit after the reset |
 | `STATUS_CLI_CODEX` | Program the wrapper runs instead of the real `codex` |
 | `STATUS_CLI_AGY` | Program the agy wrapper runs instead of the real `agy` |

@@ -25,7 +25,7 @@ use shared::state::Session;
 use shared::telemetry::{self, Event, Timer};
 use statusline::layout::Line;
 use statusline::{clock, context, model, quota};
-use usage::guard;
+use usage::{guard, live};
 
 const MAX_INPUT_BYTES: u64 = 1 << 20;
 const PAD_CHARS: [char; 2] = ['\u{2800}', ' '];
@@ -52,14 +52,20 @@ fn main() {
                 std::process::exit(1);
             }
         },
-        Some("agy-groups") => match agy::refresh(&cache_dir(), now_millis()) {
-            Ok(message) => return println!("{message}"),
-            Err(err) => {
-                telemetry::error("agy.refresh", &err);
-                eprintln!("status_cli: {err}");
-                std::process::exit(1);
+        Some(live::COMMAND) => {
+            let Some(host) = env::args().nth(2).as_deref().and_then(guard::host) else {
+                eprintln!("status_cli: usage: status_cli {} <claude|codex|agy>", live::COMMAND);
+                std::process::exit(2);
+            };
+            match live::refresh(&cache_dir(), host, now_millis()) {
+                Ok(message) => return println!("{message}"),
+                Err(err) => {
+                    telemetry::error("usage.live", &err);
+                    eprintln!("status_cli: {err}");
+                    std::process::exit(1);
+                }
             }
-        },
+        }
         Some("agy") => {
             return run_agy(env::args().skip(2).collect(), env::var_os(codex::SHIM_VAR).map(PathBuf::from));
         }
@@ -246,7 +252,7 @@ fn run_agy(args: Vec<String>, shim: Option<PathBuf>) {
         let now = now_millis();
         let mut payload = feed.read(now).unwrap_or_else(agy::waiting);
         payload.terminal_width = Some(columns);
-        let due = feed.resume_due(&payload, now, agy_groups(&payload, now).as_ref()).filter(|_| auto_resume);
+        let due = feed.resume_due(&payload, now, agy_groups(&payload).as_ref()).filter(|_| auto_resume);
         (frame(&payload, now, &mut sessions), due)
     });
     feed.remove();
@@ -309,10 +315,11 @@ fn parse(input: &[u8]) -> Result<Payload, Box<dyn Error>> {
 }
 
 fn line(payload: &Payload, now: u64, session: &mut Session) -> Line {
+    live::schedule_refresh(&cache_dir(), payload.host(), now);
     let payload = &usage::share(&cache_dir(), payload, now);
     Line {
         model: model::read(payload),
-        quotas: quota::read(payload, now, session, agy_groups(payload, now).as_ref()),
+        quotas: quota::read(payload, now, session, agy_groups(payload).as_ref()),
         context: context::read(
             payload,
             if payload.host() == Host::Claude { claude::auto_compact(payload) } else { claude::AutoCompact::default() },
@@ -326,12 +333,11 @@ fn line(payload: &Payload, now: u64, session: &mut Session) -> Line {
     }
 }
 
-fn agy_groups(payload: &Payload, now: u64) -> Option<agy::Groups> {
+fn agy_groups(payload: &Payload) -> Option<agy::Groups> {
     if payload.host() != Host::Agy {
         return None;
     }
-    let buckets = payload.quota.iter().flat_map(|quota| quota.keys().map(String::as_str));
-    agy::load(&cache_dir(), buckets, now)
+    agy::load(&cache_dir())
 }
 
 fn env_number(name: &str) -> Option<f64> {

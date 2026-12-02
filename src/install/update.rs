@@ -1,8 +1,8 @@
 use std::env;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Component, Path};
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::Command;
 
 use crate::shared::telemetry;
 use serde::Deserialize;
@@ -49,32 +49,7 @@ pub fn auto(dir: &Path, now: u64) {
     if env::var_os(NO_AUTO_UPDATE).is_some() {
         return;
     }
-    let stamp = dir.join(AUTO_STAMP);
-    let last = telemetry::read_optional("update.auto", &stamp)
-        .and_then(|bytes| String::from_utf8_lossy(&bytes).split_whitespace().next()?.parse::<u64>().ok());
-    if !due(last, now) {
-        return;
-    }
-    let Some(exe) = telemetry::logged("update.auto", env::current_exe()) else { return };
-    if exe.components().any(|part| part == Component::Normal("target".as_ref())) {
-        return;
-    }
-    let claim = format!("{now} {}", std::process::id());
-    let written = fs::create_dir_all(dir).and_then(|()| fs::write(&stamp, &claim));
-    if telemetry::logged("update.auto", written.map_err(|err| format!("{}: {err}", stamp.display()))).is_none()
-        || fs::read_to_string(&stamp).ok().as_deref() != Some(claim.as_str())
-    {
-        return;
-    }
-    crate::shared::spawn_detached("update.auto", || {
-        let mut command = Command::new(&exe);
-        command.arg("update").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        command
-    });
-}
-
-fn due(last: Option<u64>, now: u64) -> bool {
-    last.is_none_or(|at| now.saturating_sub(at) >= AUTO_EVERY_MS || at > now)
+    crate::shared::schedule(dir, AUTO_STAMP, AUTO_EVERY_MS, now, "update.auto", &["update"]);
 }
 
 fn discard_old(old: &Path) {
@@ -86,7 +61,7 @@ fn discard_old(old: &Path) {
 }
 
 fn fetch(url: &str) -> Result<Vec<u8>, String> {
-    let out = Command::new("curl")
+    let out = crate::shared::hidden(Command::new("curl"))
         .args(["-fsSL", "--retry", "3", "--max-time", MAX_SECONDS, url])
         .output()
         .map_err(|err| format!("curl is required to update: {err}"))?;
@@ -159,14 +134,6 @@ fn replace(target: &Path, binary: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn checks_for_a_new_release_at_most_once_an_hour() {
-        assert!(due(None, 0));
-        assert!(!due(Some(1_000), 1_000 + AUTO_EVERY_MS - 1));
-        assert!(due(Some(1_000), 1_000 + AUTO_EVERY_MS));
-        assert!(due(Some(5_000), 1_000));
-    }
 
     #[test]
     fn compares_versions_numerically() {
