@@ -34,8 +34,10 @@ the host waited for end of output and agy killed the line after 5 s (`statusline
 in agy's log). Builds running from a cargo `target`
 folder never update themselves, and `STATUS_CLI_NO_AUTO_UPDATE=1` turns it off.
 
-`status_cli update` moves to the latest GitHub release. It compares the release tag with the running version and stops
-if there is nothing newer. Otherwise it downloads that release's binary for your system with `curl`, which ships with
+`status_cli update` moves to the latest GitHub release. It reads the latest tag from `api.github.com`; when that
+fails (its anonymous limit of 60 calls an hour is shared by every program on the same IP and answers 403 once spent)
+it falls back to the redirect of `github.com/<repo>/releases/latest`, which has no such limit. It compares the tag with
+the running version and stops if there is nothing newer. Otherwise it downloads that release's binary for your system with `curl`, which ships with
 Windows 10 and later, macOS and most Linux distributions. It checks the SHA-256 against the release's `SHA256SUMS`,
 makes sure the new binary runs, and only then swaps it in place of the running one. Open sessions pick it up on their
 next refresh. On Windows the running binary can't be overwritten, so it is renamed to `status_cli.old`, which the next

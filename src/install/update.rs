@@ -21,19 +21,16 @@ struct Release {
 
 pub fn run() -> Result<String, String> {
     let current = env!("CARGO_PKG_VERSION");
-    let release_url = env::var("STATUS_CLI_RELEASE_URL")
-        .unwrap_or_else(|_| format!("https://api.github.com/repos/{REPO}/releases/latest"));
-    let release: Release = serde_json::from_slice(&fetch(&release_url)?)
-        .map_err(|err| format!("unreadable release from {release_url}: {err}"))?;
-    let latest = release.tag_name.trim_start_matches('v');
-    let latest_version = version(latest).ok_or_else(|| format!("unreadable release tag {}", release.tag_name))?;
+    let tag = latest_tag()?;
+    let latest = tag.trim_start_matches('v');
+    let latest_version = version(latest).ok_or_else(|| format!("unreadable release tag {tag}"))?;
     if version(current).is_some_and(|current| latest_version <= current) {
         return Ok(format!("status_cli {current} is up to date (latest release {latest})"));
     }
     let asset = asset(env::consts::OS, env::consts::ARCH)
         .ok_or_else(|| format!("no release asset for {} {}", env::consts::OS, env::consts::ARCH))?;
     let base = env::var("STATUS_CLI_BASE_URL")
-        .unwrap_or_else(|_| format!("https://github.com/{REPO}/releases/download/{}", release.tag_name));
+        .unwrap_or_else(|_| format!("https://github.com/{REPO}/releases/download/{tag}"));
     let sums = String::from_utf8_lossy(&fetch(&format!("{base}/SHA256SUMS"))?).into_owned();
     let expected = checksum(&sums, asset).ok_or_else(|| format!("no checksum published for {asset}"))?;
     let binary = fetch(&format!("{base}/{asset}"))?;
@@ -58,6 +55,43 @@ fn discard_old(old: &Path) {
     {
         telemetry::error("update", format_args!("{}: {err}", old.display()));
     }
+}
+
+fn latest_tag() -> Result<String, String> {
+    if let Ok(url) = env::var("STATUS_CLI_RELEASE_URL") {
+        return api_tag(&url);
+    }
+    api_tag(&format!("https://api.github.com/repos/{REPO}/releases/latest"))
+        .or_else(|api| redirect_tag().map_err(|redirect| format!("{api}; fallback {redirect}")))
+}
+
+fn api_tag(url: &str) -> Result<String, String> {
+    let release: Release =
+        serde_json::from_slice(&fetch(url)?).map_err(|err| format!("unreadable release from {url}: {err}"))?;
+    Ok(release.tag_name)
+}
+
+fn redirect_tag() -> Result<String, String> {
+    let url = format!("https://github.com/{REPO}/releases/latest");
+    let out = crate::shared::hidden(Command::new("curl"))
+        .args(["-fsSI", "--proto", "=https", "--retry", "3", "--max-time", MAX_SECONDS, &url])
+        .output()
+        .map_err(|err| format!("curl is required to update: {err}"))?;
+    if !out.status.success() {
+        return Err(format!("release lookup failed: {url}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    redirected_tag(&String::from_utf8_lossy(&out.stdout))
+        .ok_or_else(|| format!("no release tag in the redirect of {url}"))
+}
+
+fn redirected_tag(headers: &str) -> Option<String> {
+    let location = headers.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim().eq_ignore_ascii_case("location").then(|| value.trim())
+    })?;
+    let (_, tag) = location.rsplit_once("/releases/tag/")?;
+    let plain = !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b));
+    plain.then(|| tag.to_owned())
 }
 
 fn fetch(url: &str) -> Result<Vec<u8>, String> {
@@ -134,6 +168,14 @@ fn replace(target: &Path, binary: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_latest_tag_comes_from_the_release_redirect() {
+        let headers = "HTTP/2 302\r\nserver: github.com\r\nLocation: https://github.com/Isllanrx/status_cli/releases/tag/v1.11.0\r\n";
+        assert_eq!(redirected_tag(headers).as_deref(), Some("v1.11.0"));
+        assert_eq!(redirected_tag("HTTP/2 200\r\n"), None);
+        assert_eq!(redirected_tag("location: https://github.com/x/releases/tag/v1/../evil"), None);
+    }
 
     #[test]
     fn compares_versions_numerically() {
