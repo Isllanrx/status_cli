@@ -181,6 +181,63 @@ claimable reset: agy then shows its quota reset card, and the card's key handler
 Ghidra) takes `y` and Enter as "redeem a banked reset", so typed text could spend one. Subcommands and one-shot runs
 (`-p`/`--print`/`--prompt`, `--help`, `--version`, `plugin`, `update`, `mcp`, `models` and the like) run agy directly.
 
+### claude-rs wrapper
+
+[claude-rs](https://www.npmjs.com/package/claude-code-rust) (npm `claude-code-rust`) is a Ratatui terminal over the
+Claude Agent SDK. It never runs the `statusLine` command from the Claude settings (its footer is its own), so the
+stdin payload can't reach status_cli. `status_cli claude-rs [args]` runs it in the same pseudo-terminal wrapper as
+Codex and agy (two reserved rows, redrawn every 250 ms, exit code returned, keys passed through) and builds a Claude
+payload from the session transcript. Arguments pass through unchanged. On Windows the program is started as
+`cmd /d /c claude-rs <args>` because npm installs it as `claude-rs.cmd`/`claude-rs.ps1`, the same way as Codex;
+`STATUS_CLI_CLAUDE_RS` replaces the program (the tests use it). Without a terminal the wrapper runs claude-rs directly,
+and the subcommands that don't open the TUI (`completions`, `man`, `update-worker`, `doctor`, `logs`, `config`, `help`,
+`--help`, `--version`) run it directly too; `resume` is wrapped.
+
+The Agent SDK writes the transcript the way Claude Code does: `<CLAUDE_CONFIG_DIR or ~/.claude>/projects/<slug>/<sessionId>.jsonl`,
+where the slug is the working folder with every character outside `[A-Za-z0-9]` replaced by `-` (one per UTF-16
+unit, as the SDK's JavaScript does; past 200 characters the SDK appends a hash, so then every folder starting with the
+first 200 is searched). The folder is the current one, or `--dir`/`-C` resolved against it. Session discovery mirrors
+the Codex launch rules: once a second the wrapper lists the `*.jsonl` files of that folder modified since the launch
+(2 s tolerance), newest first, and takes the first whose latest record that carries `entrypoint` says `sdk-ts` (the
+Claude Code CLI writes `cli`) with a `cwd` equal to the launch folder (same comparison as Codex). Checking the latest
+such record instead of the first lets a Claude Code session resumed inside claude-rs count. Because the scan repeats,
+`/new` and `/resume` inside claude-rs are followed as soon as the other file is written. Each file is read once per
+change of size or modification time: the first 64 KB for the first record's `timestamp` and the last 256 KB for
+everything else.
+
+From that tail, the newest `assistant` record that is not `isSidechain` and whose `message.model` is not
+`<synthetic>` (the SDK's local error replies) gives:
+
+- the model: `message.model` named the way Claude Code names it, `claude-opus-5-5` as `Opus 5.5`, `claude-haiku-4-5-20251001`
+  as `Haiku 4.5` (date suffix and `[1m]` dropped, family capitalized, version digits joined with dots); an id with no
+  Claude family is shown as is;
+- the effort: the record's top-level `effort`;
+- the context: `input_tokens + cache_creation_input_tokens + cache_read_input_tokens` of `message.usage` over a
+  1 000 000-token window when `requestedModel` or `message.model` carries `[1m]`, otherwise 200 000 (the transcript
+  has no window size). The gauge is the Claude `Compactar` gauge with the auto-compact window from the Claude
+  settings and environment, using the launch folder as the project folder.
+
+`session_id` is the newest record's `sessionId`, so the per-session state is the Claude one. The clock counts from the
+later of the transcript's first `timestamp` and the launch, so a resumed session counts this window. Before the first
+turn (no transcript yet, or no assistant record in it) the model and effort are the ones passed with `--model` and
+`--effort`, through the same naming; without them the model column stays out, as on Claude Code with no data.
+
+The `Sessão`/`Semana` columns belong to a Claude account login only. One rule, `metered()` in `src/claude_rs/mod.rs`,
+decides it: when `ANTHROPIC_API_KEY` is set and not empty in the wrapper's environment (claude-rs inherits it and the
+Agent SDK bills the API key, not the account), the payload is marked metered, the line has no `Sessão`/`Semana`
+columns, no live usage read is scheduled and the shared usage file is not touched. Without the key claude-rs runs on
+the account login, and the columns come from the shared Claude usage and the live `/usage` read, exactly as in Claude
+Code. An `apiKeyHelper` or cloud-provider login is not detected. There is no auto-resume after a usage limit: the
+transcript carries no rate-limit reading to time a resume.
+
+claude-rs renders its composer and footer inline, right below the scrollback, so on a fresh screen they sit at the top
+with empty rows down to the status line. The wrapper therefore does not start claude-rs directly: it starts
+`status_cli claude-rs-child <pad> <args>` inside the PTY, which prints `pad` blank lines (PTY rows minus one) and then
+runs claude-rs with the same arguments, returning its exit code. claude-rs reads the cursor at the bottom and places its
+live area just above the status rows, the way Claude Code looks once the screen is full. Without a terminal, or when the
+current executable cannot be located, claude-rs is started directly. `status_cli claude-rs --once`
+prints the line once for the newest claude-rs session of the current folder.
+
 ## What it shows
 
 | Segment | Meaning |
@@ -367,6 +424,7 @@ Everything works out of the box. These environment variables change the defaults
 | `STATUS_CLI_NO_AUTO_RESUME` | The Codex and agy wrappers do not continue a turn stopped by the usage limit after the reset |
 | `STATUS_CLI_CODEX` | Program the wrapper runs instead of the real `codex` |
 | `STATUS_CLI_AGY` | Program the agy wrapper runs instead of the real `agy` |
+| `STATUS_CLI_CLAUDE_RS` | Program the claude-rs wrapper runs instead of the real `claude-rs` |
 | `STATUS_CLI_NO_SHIM` | `status_cli setup` does not install the `codex.exe`/`agy.exe` shims |
 
 ## Compatibility

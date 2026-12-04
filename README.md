@@ -46,6 +46,7 @@ line (it installs `%ProgramFiles%\status_cli\codex.exe` ahead of npm's `codex` i
 | `status_cli setup` | Configures Claude Code, agy and Codex |
 | `status_cli doctor` | Checks the installation; exits with 1 if something is missing |
 | `status_cli update` | Installs the latest release after checking its SHA-256 |
+| `status_cli claude-rs [args]` | Runs [claude-rs](https://www.npmjs.com/package/claude-code-rust) with the line at the bottom (it has no status line of its own), its composer kept right above the line; the account limits show only on an account login, not with `ANTHROPIC_API_KEY` |
 
 ## What it shows
 
@@ -64,7 +65,7 @@ bars and icons go, then whole columns from the right.
 | Modelo | Model and version as the host reports them, reasoning effort, `· fast` in fast mode |
 | Sessão | 5-hour usage. `↻` time to reset, `→` the current pace runs out first, `· Sem Mudança Há 12m` no change for 10+ minutes |
 | Semana | Weekly usage. On agy, `Suspensa` when agy says the window does not apply right now |
-| Compactar | Claude Code: progress towards auto-compact, using the window from your settings |
+| Compactar | Claude Code and claude-rs: progress towards auto-compact, using the window from your settings |
 | Contexto | Codex and agy: share of the context window in use |
 | Tempo | Time since the session window opened, `HH:MM:SS` up to 23:59:59, then `2d 03:25:24` |
 
@@ -86,7 +87,7 @@ bars and icons go, then whole columns from the right.
 
 ## More
 
-- [How it works](docs/details.md): host settings, data sources, Codex and agy wrappers, usage sharing, guard hooks, languages
+- [How it works](docs/details.md): host settings, data sources, Codex, agy and claude-rs wrappers, usage sharing, guard hooks, languages
 - [Security](SECURITY.md)
 
 ## Development

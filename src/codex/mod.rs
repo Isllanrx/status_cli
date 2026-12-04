@@ -4,6 +4,7 @@ mod turn;
 mod window;
 
 pub use launch::{GUARD_VAR, SHIM_VAR, command, installed_status_cli, interactive, without};
+pub use sessions::same_dir;
 
 use std::env;
 use std::error::Error;

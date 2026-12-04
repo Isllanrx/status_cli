@@ -78,6 +78,37 @@ Source: `codex-rs` in the clone.
 | subcommands | `cli/src/main.rs` `enum Subcommand` | a new subcommand would be wrapped in the PTY; keep `SUBCOMMANDS` in `src/codex/launch.rs` in sync |
 | npm launcher | `codex-cli/bin/codex.js` resolves the native binary from its package, not from `PATH` | the shim only needs `codex` on `PATH` |
 
+## claude-rs
+
+Verified on 2026-12-04 against `claude-code-rust` 0.16.4 (npm) over `@anthropic-ai/claude-agent-sdk` 0.3.332. The
+Rust source is the contract for the CLI; the SDK's transcript format is the Claude Code one.
+
+| status_cli reads | Contract | If it changes |
+| --- | --- | --- |
+| `statusLine` | not run; the footer is its own (`docs/src/configure.md`) | why the PTY wrapper exists |
+| CLI | `src/lib.rs` `Cli`: `--model`, `--effort`, `--dir`/`-C`, `--resume`/`-r`, `--continue`/`-c`; `enum Command` `resume`, `completions`, `man`, `update-worker`, `doctor`, `logs`, `config` (+ clap `help`) | keep `SUBCOMMANDS` in `src/claude_rs/mod.rs` in sync; `--model`/`--effort` feed the line before the first turn |
+| npm launcher | `%APPDATA%\npm\claude-rs.cmd`/`.ps1` | started through `cmd /d /c claude-rs` on Windows |
+| `<CLAUDE_CONFIG_DIR or ~/.claude>/projects/<slug>/<sessionId>.jsonl`, slug = cwd with every char outside `[A-Za-z0-9]` as `-` | Agent SDK session storage, same as Claude Code; no file until the first turn; `/new` and `/resume` switch files | session discovery |
+| record `entrypoint` (`sdk-ts`; the CLI writes `cli`), `cwd`, `sessionId`, `timestamp`, `isSidechain` | Claude Code transcript fields | which file belongs to this launch, clock start |
+| `assistant` record: `message.model`, `message.usage.{input_tokens, cache_creation_input_tokens, cache_read_input_tokens}`, top-level `effort`, `requestedModel` (`[1m]` suffix) | written by the SDK; `<synthetic>` model for local errors | model, effort, context |
+| model naming | claude-rs `agent-sdk/src/bridge/model_metadata.ts` `humanizeModelId` (family + dotted version) | `display_name` in `src/claude_rs/transcript.rs` |
+| `ANTHROPIC_API_KEY` | the SDK bills the API key when set, otherwise the account login | the key hides the account limits (`Sessão`/`Semana`) |
+| inline live area | `docs/src/about.md`: the composer and footer render inline below the scrollback, with no option to anchor them to the bottom | the child is started through `status_cli claude-rs-child <rows>`, which prints blank lines so the live area starts just above the status rows |
+
+```powershell
+$ref = 'E:\Projetos_Pessoais\_ref\claude-code-rust'
+git -C $ref pull --ff-only
+Select-String -Path "$ref\src\lib.rs" -Pattern 'pub enum Command' -Context 0,30
+Select-String -Path "$ref\src\lib.rs" -Pattern 'pub model:|pub effort:|pub dir:'
+Select-String -Path "$ref\agent-sdk\src\bridge\model_metadata.ts" -Pattern 'function humanizeModelId' -Context 0,25
+Select-String -Path "$ref\docs\src\configure.md" -Pattern 'status ?line|footer'
+Get-ChildItem "$env:USERPROFILE\.claude\projects" -Recurse -Filter *.jsonl | Sort-Object LastWriteTime -Descending | Select-Object -First 5 FullName
+status_cli claude-rs --once
+```
+
+Then open a claude-rs session, send one prompt and check that the line shows its model, effort and context, and that
+`/new` moves the line to the new session within a second.
+
 ## Re-check on every update
 
 ```powershell
@@ -115,5 +146,10 @@ agy or Claude Code payload field, capture a real payload into a temporary cache 
   accumulated `total_duration_ms`.
 - Codex: if the app-server daemon was first initialized by remote control, terminal sessions carry the
   `codex_cli_rs` originator and are not read.
+- claude-rs: `--resume <id>`/`--continue` show the requested model until the resumed session is written again (its
+  file is older than the launch); two claude-rs windows in the same folder follow whichever wrote last; the context
+  window is assumed (200k, or 1M with `[1m]`) because the transcript has no window size; an `apiKeyHelper` or a
+  cloud-provider login is not seen as API billing; on Windows an argument with `&` or `|` and no spaces is split by
+  `cmd`, as for Codex.
 - The guard reads the session gauges by their translated label, so a language change orphans the previous reading
   until its window resets.

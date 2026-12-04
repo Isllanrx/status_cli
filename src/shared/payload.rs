@@ -49,6 +49,8 @@ pub struct Payload {
     pub usage_changed_at: Option<u64>,
     #[serde(skip)]
     pub usage_limited_at: Option<u64>,
+    #[serde(skip)]
+    pub metered: bool,
 }
 
 #[derive(Clone, Default, Deserialize)]

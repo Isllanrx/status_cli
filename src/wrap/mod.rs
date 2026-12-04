@@ -15,7 +15,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crossterm::terminal;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
-use stream::{STATUS_ROWS, Stream};
+pub use stream::STATUS_ROWS;
+use stream::Stream;
 
 use crate::shared::telemetry;
 

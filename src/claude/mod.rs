@@ -69,7 +69,7 @@ fn env_window(raw: &str) -> Option<f64> {
     Some(tokens.clamp(MIN_WINDOW, MAX_WINDOW))
 }
 
-fn canonical(id: &str) -> String {
+pub fn canonical(id: &str) -> String {
     let id = id.trim().to_ascii_lowercase().replace("[1m]", "");
     match id.rsplit_once('-') {
         Some((base, date)) if date.len() == 8 && date.chars().all(|c| c.is_ascii_digit()) => base.to_owned(),

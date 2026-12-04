@@ -1,5 +1,6 @@
 mod agy;
 mod claude;
+mod claude_rs;
 mod codex;
 mod i18n;
 mod install;
@@ -11,7 +12,7 @@ mod wrap;
 
 use std::env;
 use std::error::Error;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::thread;
@@ -72,6 +73,8 @@ fn main() {
         Some("codex") => {
             return run_codex(env::args().skip(2).collect(), env::var_os(codex::SHIM_VAR).map(PathBuf::from));
         }
+        Some("claude-rs") => return run_claude_rs(env::args().skip(2).collect()),
+        Some(claude_rs::CHILD) => exit_wrapped(claude_rs::child(&env::args().skip(2).collect::<Vec<_>>()), "claude-rs"),
         Some("guard") => {
             let Some(host) = env::args().nth(2).as_deref().and_then(guard::host) else {
                 eprintln!("status_cli: usage: status_cli guard <claude|codex|agy>");
@@ -259,6 +262,34 @@ fn run_agy(args: Vec<String>, shim: Option<PathBuf>) {
     exit_wrapped(code, &launch.program)
 }
 
+fn run_claude_rs(args: Vec<String>) {
+    let once = args.iter().any(|arg| arg == claude_rs::ONCE_FLAG);
+    let launch = claude_rs::command(&args);
+    if !once && !claude_rs::interactive(&args) {
+        exit_with(Command::new(&launch.program).args(&launch.args).status(), &launch.program);
+    }
+    let cwd = match env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(err) => exit_wrapped(Err(err.into()), "status_cli"),
+    };
+    let mut reader = claude_rs::Reader::new(if once { 0 } else { now_millis() }, &cwd, &args);
+    let mut sessions: Sessions = None;
+    let mut render = move |columns: Option<usize>| {
+        let now = now_millis();
+        let mut payload = reader.read(now);
+        payload.terminal_width = columns;
+        frame(&payload.validated(), now, &mut sessions)
+    };
+    if once {
+        return println!("{}", render(terminal_size::terminal_size().map(|(width, _)| width.0 as usize)));
+    }
+    let rows = terminal_size::terminal_size()
+        .filter(|_| io::stdin().is_terminal() && io::stdout().is_terminal())
+        .map_or(0, |(_, height)| height.0);
+    let code = wrap::run(&claude_rs::padded(&args, rows), "", |columns| (render(Some(columns)), None));
+    exit_wrapped(code, &launch.program)
+}
+
 type Sessions = Option<(Option<String>, Session)>;
 
 fn frame(payload: &Payload, now: u64, sessions: &mut Sessions) -> String {
@@ -315,11 +346,21 @@ fn parse(input: &[u8]) -> Result<Payload, Box<dyn Error>> {
 }
 
 fn line(payload: &Payload, now: u64, session: &mut Session) -> Line {
-    live::schedule_refresh(&cache_dir(), payload.host(), now);
-    let payload = &usage::share(&cache_dir(), payload, now);
+    let shared;
+    let payload = if payload.metered {
+        payload
+    } else {
+        live::schedule_refresh(&cache_dir(), payload.host(), now);
+        shared = usage::share(&cache_dir(), payload, now);
+        &shared
+    };
     Line {
         model: model::read(payload),
-        quotas: quota::read(payload, now, session, agy_groups(payload).as_ref()),
+        quotas: if payload.metered {
+            Vec::new()
+        } else {
+            quota::read(payload, now, session, agy_groups(payload).as_ref())
+        },
         context: context::read(
             payload,
             if payload.host() == Host::Claude { claude::auto_compact(payload) } else { claude::AutoCompact::default() },
