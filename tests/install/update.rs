@@ -43,12 +43,12 @@ fn installed(temp: &TempDir) -> PathBuf {
 }
 
 fn update(target: &Path, release: &Path) -> Output {
-    Command::new(target)
-        .arg("update")
-        .env("STATUS_CLI_RELEASE_URL", url(&release.join("latest.json")))
-        .env("STATUS_CLI_BASE_URL", url(release))
-        .output()
-        .unwrap()
+    output(
+        Command::new(target)
+            .arg("update")
+            .env("STATUS_CLI_RELEASE_URL", url(&release.join("latest.json")))
+            .env("STATUS_CLI_BASE_URL", url(release)),
+    )
 }
 
 #[test]

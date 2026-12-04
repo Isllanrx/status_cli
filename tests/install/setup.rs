@@ -109,13 +109,12 @@ fn a_binary_named_codex_runs_the_wrapper_and_runs_codex_directly_when_nested() {
     fs::create_dir_all(&shim).unwrap();
     let codex = shim.join(format!("codex{}", std::env::consts::EXE_SUFFIX));
     fs::copy(env!("CARGO_BIN_EXE_status_cli"), &codex).unwrap();
-    let once = Command::new(&codex).arg("--once").env("CODEX_HOME", &temp.0).env("PATH", &shim).output().unwrap();
+    let once = output(Command::new(&codex).arg("--once").env("CODEX_HOME", &temp.0).env("PATH", &shim));
     assert!(String::from_utf8(once.stdout).unwrap().contains("status_cli: no Codex session found"));
     let (program, args) =
         if cfg!(windows) { ("cmd", &["/d", "/c", "exit 7"][..]) } else { ("sh", &["-c", "exit 7"][..]) };
     for marker in ["STATUS_CLI_IN_CODEX", "STATUS_CLI_SHIM"] {
-        let nested =
-            Command::new(&codex).args(args).env(marker, &shim).env("STATUS_CLI_CODEX", program).output().unwrap();
+        let nested = output(Command::new(&codex).args(args).env(marker, &shim).env("STATUS_CLI_CODEX", program));
         assert_eq!(nested.status.code(), Some(7), "{marker}");
     }
 }

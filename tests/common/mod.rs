@@ -149,3 +149,15 @@ pub fn assert_clock(text: &str, hhmm: &str) {
     let clock = cell.rsplit(' ').next().unwrap_or_default();
     assert!(clock.starts_with(hhmm) && clock.len() == hhmm.len() + 3, "{text:?} should show {hhmm}:ss");
 }
+
+pub fn output(command: &mut Command) -> std::process::Output {
+    for _ in 0..50 {
+        match command.output() {
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            result => return result.unwrap(),
+        }
+    }
+    command.output().unwrap()
+}
