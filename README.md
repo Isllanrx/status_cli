@@ -8,7 +8,7 @@
   <a href="https://github.com/Isllanrx/status_cli/actions/workflows/ci.yml"><img src="https://github.com/Isllanrx/status_cli/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/Isllanrx/status_cli/releases/latest"><img src="https://img.shields.io/github/v/release/Isllanrx/status_cli" alt="Release"></a>
   <a href="https://github.com/Isllanrx/status_cli/releases"><img src="https://img.shields.io/github/downloads/Isllanrx/status_cli/total" alt="Downloads"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+  <a href="https://github.com/the-shop/mitnc/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0"></a>
 </p>
 
 Status line for [Claude Code](https://code.claude.com/docs/en/statusline), the
@@ -100,4 +100,4 @@ cargo test
 
 ## License
 
-[MIT](LICENSE)
+[MITNC-1.0](LICENSE)

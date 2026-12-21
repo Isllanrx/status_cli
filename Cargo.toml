@@ -4,7 +4,7 @@ version = "1.1.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Right-aligned status line for Claude Code and Antigravity CLI"
-license = "MIT"
+license-file = "LICENSE"
 repository = "https://github.com/Isllanrx/status_cli"
 
 [dependencies]
