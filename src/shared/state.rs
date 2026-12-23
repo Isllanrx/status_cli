@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 pub const FILE_PREFIX: &str = "status_cli-";
 const TTL: Duration = Duration::from_secs(7 * 86_400);
+const FEED_TTL: Duration = Duration::from_secs(86_400);
+const LEFTOVER_TTL: Duration = Duration::from_secs(3_600);
 const TRANSITION_MS: u64 = 3_000;
 const CLOCK_DRIFT_MS: u64 = 2_000;
 
@@ -147,12 +149,12 @@ pub fn read(dir: &Path, key: &str, labels: &[&str]) -> Option<Reading> {
 
 pub fn write_atomic(file: &Path, bytes: &[u8]) -> io::Result<()> {
     let staging = file.with_extension(format!("tmp{}", std::process::id()));
-    fs::write(&staging, bytes)?;
-    let renamed = fs::rename(&staging, file).or_else(|_| fs::rename(&staging, file));
-    if renamed.is_err() {
+    let written =
+        fs::write(&staging, bytes).and_then(|()| fs::rename(&staging, file).or_else(|_| fs::rename(&staging, file)));
+    if written.is_err() {
         telemetry::remove("state.save", &staging);
     }
-    renamed
+    written
 }
 
 fn load(file: &Path) -> Option<Snapshot> {
@@ -162,13 +164,23 @@ fn load(file: &Path) -> Option<Snapshot> {
 fn prune(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with(FILE_PREFIX) {
-            continue;
-        }
+        let Some(ttl) = lifetime(&entry.file_name().to_string_lossy()) else { continue };
         let modified = entry.metadata().and_then(|m| m.modified());
-        if modified.is_ok_and(|m| SystemTime::now().duration_since(m).unwrap_or_default() > TTL) {
+        if modified.is_ok_and(|m| SystemTime::now().duration_since(m).unwrap_or_default() > ttl) {
             telemetry::remove("state.prune", &entry.path());
         }
+    }
+}
+
+fn lifetime(name: &str) -> Option<Duration> {
+    let staging =
+        name.rsplit_once(".tmp").is_some_and(|(_, pid)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
+    if staging || name == "agy-quota-groups.lock" {
+        Some(LEFTOVER_TTL)
+    } else if name.starts_with("agy-feed-") && name.ends_with(".json") {
+        Some(FEED_TTL)
+    } else {
+        name.starts_with(FILE_PREFIX).then_some(TTL)
     }
 }
 
@@ -185,6 +197,39 @@ mod tests {
         write_atomic(&file, b"new").unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"new");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_staging_file() {
+        let dir = std::env::temp_dir().join(format!("status_cli-staging-{}", std::process::id()));
+        fs::create_dir_all(dir.join("taken").join("child")).unwrap();
+        assert!(write_atomic(&dir.join("taken"), b"new").is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pruning_drops_only_expired_leftovers() {
+        let dir = std::env::temp_dir().join(format!("status_cli-prune-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let aged = |name: &str, hours: u64| {
+            let file = fs::File::create(dir.join(name)).unwrap();
+            file.set_modified(SystemTime::now() - Duration::from_secs(hours * 3_600)).unwrap();
+        };
+        aged("agy-feed-1.json", 25);
+        aged("agy-feed-2.json", 23);
+        aged("usage-claude.tmp42", 2);
+        aged("agy-quota-groups.lock", 2);
+        aged("status_cli-old", 8 * 24);
+        aged("status_cli-recent", 25);
+        aged("usage-claude.json", 8 * 24);
+        aged("status_cli.log", 8 * 24);
+        prune(&dir);
+        let mut left: Vec<String> =
+            fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["agy-feed-2.json", "status_cli-recent", "status_cli.log", "usage-claude.json"]);
         fs::remove_dir_all(&dir).unwrap();
     }
 

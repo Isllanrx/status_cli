@@ -47,8 +47,45 @@ fn update(target: &Path, release: &Path) -> Output {
         Command::new(target)
             .arg("update")
             .env("STATUS_CLI_RELEASE_URL", url(&release.join("latest.json")))
-            .env("STATUS_CLI_BASE_URL", url(release)),
+            .env("STATUS_CLI_BASE_URL", url(release))
+            .env("ProgramFiles", programs(target))
+            .env("ProgramW6432", programs(target)),
     )
+}
+
+fn programs(target: &Path) -> PathBuf {
+    target.parent().unwrap().with_file_name("programs")
+}
+
+fn old_shim(target: &Path) -> PathBuf {
+    let dir = programs(target).join("status_cli");
+    fs::create_dir_all(&dir).unwrap();
+    let shim = dir.join(format!("codex{}", std::env::consts::EXE_SUFFIX));
+    fs::write(&shim, b"old").unwrap();
+    shim
+}
+
+#[test]
+fn update_refreshes_the_shims_that_exist() {
+    let temp = TempDir::new();
+    let (release, target) = (publish(&temp, "v99.0.0", false), installed(&temp));
+    let shim = old_shim(&target);
+    let out = update(&target, &release);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(fs::read(&shim).unwrap().ends_with(MARKER));
+    assert!(!shim.with_file_name(format!("agy{}", std::env::consts::EXE_SUFFIX)).exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn doctor_reports_an_outdated_shim() {
+    let temp = TempDir::new();
+    let target = installed(&temp);
+    let shim = old_shim(&target);
+    let programs = programs(&target);
+    let out = output(Command::new(&target).arg("doctor").env("ProgramFiles", &programs).env("ProgramW6432", &programs));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(&format!("stale   {} differs", shim.display())), "{stdout}");
 }
 
 #[test]

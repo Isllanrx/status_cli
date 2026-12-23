@@ -4,6 +4,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Command;
 
+use super::shim;
 use crate::shared::telemetry;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -39,7 +40,8 @@ pub fn run() -> Result<String, String> {
     }
     let target = env::current_exe().map_err(|err| format!("cannot locate the running binary: {err}"))?;
     replace(&target, &binary)?;
-    Ok(format!("Updated status_cli {current} -> {latest} at {}", target.display()))
+    let hint = shim::refresh(&target).map(|hint| format!("; {hint}")).unwrap_or_default();
+    Ok(format!("Updated status_cli {current} -> {latest} at {}{hint}", target.display()))
 }
 
 pub fn auto(dir: &Path, now: u64) {

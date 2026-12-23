@@ -52,7 +52,40 @@ fn install_tool(exe: &Path, tool: &Tool) -> Result<String, String> {
     }
 }
 
+fn stale(exe: &Path) -> impl Iterator<Item = PathBuf> {
+    let dir = dir();
+    TOOLS
+        .iter()
+        .filter_map(move |tool| Some(dir.as_ref()?.join(format!("{}{}", tool.name, env::consts::EXE_SUFFIX))))
+        .filter(move |shim| match (fs::read(exe), fs::read(shim)) {
+            (Ok(current), Ok(copied)) => current != copied,
+            _ => false,
+        })
+}
+
+pub fn refresh(exe: &Path) -> Option<String> {
+    if env::var_os(SKIP_VAR).is_some() {
+        return None;
+    }
+    let failed: Vec<String> = stale(exe)
+        .filter(|shim| {
+            let copied = copy(exe, shim).map_err(|err| format!("{}: {err}", shim.display()));
+            telemetry::logged("update.shim", copied).is_none()
+        })
+        .map(|shim| shim.display().to_string())
+        .collect();
+    (!failed.is_empty())
+        .then(|| format!("still old: {}; run `status_cli setup` from an elevated PowerShell", failed.join(", ")))
+}
+
 pub fn doctor() -> Vec<String> {
+    let outdated = env::current_exe().ok().into_iter().flat_map(|exe| stale(&exe).collect::<Vec<_>>()).map(|shim| {
+        format!(
+            "stale   {} differs from this status_cli {}; run `status_cli setup` from an elevated PowerShell",
+            shim.display(),
+            env!("CARGO_PKG_VERSION")
+        )
+    });
     TOOLS
         .iter()
         .map(|tool| {
@@ -69,6 +102,7 @@ pub fn doctor() -> Vec<String> {
                 None => format!("info    {name} is not on PATH"),
             }
         })
+        .chain(outdated)
         .collect()
 }
 

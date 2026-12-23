@@ -91,7 +91,8 @@ fn main() {
     let mut timer = Timer::start();
     let now = now_millis();
     let mut raw = None;
-    let payload = read_input().and_then(|input| {
+    let input = telemetry::read_document(io::stdin().lock().take(MAX_INPUT_BYTES));
+    let payload = input.map_err(Box::<dyn Error>::from).and_then(|input| {
         timer.mark("stdin");
         let payload = parse(&input);
         timer.mark("parse");
@@ -333,12 +334,6 @@ fn run_setup() {
     if failed {
         std::process::exit(1);
     }
-}
-
-fn read_input() -> Result<Vec<u8>, Box<dyn Error>> {
-    let mut input = Vec::with_capacity(4096);
-    io::stdin().lock().take(MAX_INPUT_BYTES).read_to_end(&mut input)?;
-    Ok(input)
 }
 
 fn parse(input: &[u8]) -> Result<Payload, Box<dyn Error>> {
