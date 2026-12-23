@@ -150,9 +150,7 @@ fn merge(stored: &Store, source: Option<String>, current: Readings, now: u64) ->
             continue;
         }
         let known = shared.get(&key);
-        let owner = known.is_some_and(|known| {
-            prior.is_some_and(|prior| same(prior, known)) || (authoritative && !same_window(known, &reading))
-        });
+        let owner = known.is_some_and(|known| authoritative || prior.is_some_and(|prior| same(prior, known)));
         let mut next = match known {
             Some(known) if !changed && known.resets_at != NOT_STARTED => *known,
             Some(known) if owner || newer_window(&reading, known) => reading,

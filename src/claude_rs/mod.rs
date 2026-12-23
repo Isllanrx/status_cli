@@ -80,7 +80,7 @@ impl Reader {
     }
 }
 
-fn metered() -> bool {
+pub fn metered() -> bool {
     env::var_os(API_KEY_VAR).is_some_and(|key| !key.is_empty())
 }
 

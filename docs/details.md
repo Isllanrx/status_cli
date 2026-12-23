@@ -225,7 +225,8 @@ turn (no transcript yet, or no assistant record in it) the model and effort are 
 The `Sessão`/`Semana` columns belong to a Claude account login only. One rule, `metered()` in `src/claude_rs/mod.rs`,
 decides it: when `ANTHROPIC_API_KEY` is set and not empty in the wrapper's environment (claude-rs inherits it and the
 Agent SDK bills the API key, not the account), the payload is marked metered, the line has no `Sessão`/`Semana`
-columns, no live usage read is scheduled and the shared usage file is not touched. Without the key claude-rs runs on
+columns, no live usage read is scheduled and the shared usage file is not touched. The Claude `guard` hook stays
+silent in that environment too, so the subscription's limits never block a session billed to the key. Without the key claude-rs runs on
 the account login, and the columns come from the shared Claude usage and the live `/usage` read, exactly as in Claude
 Code. An `apiKeyHelper` or cloud-provider login is not detected. There is no auto-resume after a usage limit: the
 transcript carries no rate-limit reading to time a resume.
@@ -265,7 +266,8 @@ account (`usage-claude.json`, `usage-codex.json`, `usage-agy.json` in the cache 
 the `guard` hook names it the same way. The file also keeps what each session last reported; a session whose reading
 changed (or a session reporting for the first time) has just heard from the server, so its reading becomes the shared
 value, while a session repeating an old reading does not. Usage can go down inside a window (Codex rollouts show
-drops such as 97% to 93% with the same reset time), so the latest change wins, not the highest value. A reading with
+drops such as 97% to 93% with the same reset time), so the latest change wins, not the highest value. A live reading (see Live usage) always replaces the shared
+value, up or down, because it was just fetched from the server. A reading with
 a reset time more than 15 minutes later starts a new window, and expired sessions are dropped. Every open
 terminal then shows the same value, and a new session shows it before its first response. A window whose reset time
 has passed shows 0% until the host reports the new one, instead of the usage from before the reset: the shared file

@@ -83,7 +83,8 @@ fn turn(record: Option<&Value>) -> Payload {
     let counts: Vec<f64> = INPUT_KEYS.iter().filter_map(|key| usage[*key].as_f64()).collect();
     let requested = [id, record["requestedModel"].as_str()];
     let long = requested.into_iter().flatten().any(|m| m.to_lowercase().contains("[1m]"))
-        || (std::env::var_os("CLAUDE_CODE_DISABLE_1M_CONTEXT").is_none() && id.is_some_and(native_long));
+        || (!std::env::var("CLAUDE_CODE_DISABLE_1M_CONTEXT").is_ok_and(|value| crate::claude::truthy(&value))
+            && id.is_some_and(native_long));
     let size = if long { LONG_WINDOW } else { DEFAULT_WINDOW };
     let used = (!counts.is_empty()).then(|| counts.iter().sum::<f64>() / size * 100.0);
     payload.context_window =

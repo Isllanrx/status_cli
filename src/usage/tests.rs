@@ -49,6 +49,8 @@ fn a_lagging_terminal_does_not_lower_a_newer_live_reading() {
     assert_eq!(merged.shared["five_hour"].used, 45.0);
     let live = merge(&merged, Some(live::SOURCE.to_owned()), one("five_hour", reading(46.0, NOW + 3_600_000)), NOW);
     assert_eq!(live.shared["five_hour"].used, 46.0);
+    let lower = merge(&live, Some(live::SOURCE.to_owned()), one("five_hour", reading(2.0, NOW + 3_600_000)), NOW);
+    assert_eq!(lower.shared["five_hour"].used, 2.0);
 }
 
 #[test]

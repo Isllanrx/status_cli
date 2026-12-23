@@ -90,7 +90,10 @@ impl Session {
     }
 
     pub fn track(&mut self, label: &str, pct: Option<f64>) -> Option<Motion> {
-        let pct = pct?;
+        let Some(pct) = pct else {
+            self.current.gauges.remove(label);
+            return None;
+        };
         let now = self.now;
         let trend = self.current.gauges.entry(label.to_owned()).or_insert(Trend {
             from: pct,
@@ -295,5 +298,7 @@ mod tests {
         assert_eq!(s.current.gauges["x"].resets_at, Some(9_000));
         let json = serde_json::to_string(&s.current).unwrap();
         assert!(json.contains(r#""resets_at":9000"#));
+        s.track("x", None);
+        assert!(s.current.gauges.is_empty());
     }
 }

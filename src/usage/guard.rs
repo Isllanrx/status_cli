@@ -4,6 +4,7 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::claude_rs;
 use crate::codex;
 use crate::i18n::{ALL, labels};
 use crate::render::style::duration;
@@ -56,14 +57,12 @@ pub fn host(name: &str) -> Option<Host> {
 }
 
 pub fn run(host: Host, dir: &Path, now: u64) -> Option<String> {
-    let mut bytes = Vec::new();
-    let input =
-        io::stdin().lock().take(MAX_INPUT_BYTES).read_to_end(&mut bytes).map_err(|err| err.to_string()).and_then(
-            |_| {
-                serde_json::from_slice::<Input>(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes))
-                    .map_err(|err| err.to_string())
-            },
-        );
+    let input = telemetry::read_document(io::stdin().lock().take(MAX_INPUT_BYTES))
+        .map_err(|err| err.to_string())
+        .and_then(|bytes| {
+            serde_json::from_slice::<Input>(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes))
+                .map_err(|err| err.to_string())
+        });
     let reply = telemetry::logged("guard.input", input)
         .and_then(|input| respond(host, &input, &usage(host, &input, dir, now)?, now));
     reply.or_else(|| (host == Host::Agy).then(|| "{}".to_owned()))
@@ -81,6 +80,7 @@ fn usage(host: Host, input: &Input, dir: &Path, now: u64) -> Option<Usage> {
         ..Payload::default()
     };
     let shared = match host {
+        Host::Claude if claude_rs::metered() => return None,
         Host::Claude => Some(super::view(dir, &identity, now)),
         Host::Codex => {
             let rollout = input
