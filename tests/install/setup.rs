@@ -10,7 +10,11 @@ fn setup(home: &std::path::Path) -> std::process::Output {
 }
 
 fn setup_unlocked(home: &std::path::Path) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_status_cli"))
+    setup_with(std::path::Path::new(env!("CARGO_BIN_EXE_status_cli")), home)
+}
+
+fn setup_with(exe: &std::path::Path, home: &std::path::Path) -> std::process::Output {
+    Command::new(exe)
         .arg("setup")
         .env("HOME", home)
         .env("USERPROFILE", home)
@@ -92,12 +96,13 @@ fn setup_turns_off_the_native_codex_line_without_losing_settings() {
 #[test]
 fn setup_removes_the_old_codex_stt_shortcut() {
     let temp = TempDir::new();
-    let alias = std::path::Path::new(env!("CARGO_BIN_EXE_status_cli"))
-        .with_file_name(format!("codex-stt{}", std::env::consts::EXE_SUFFIX));
-    let _serial = SETUP.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let _ = fs::remove_file(&alias);
+    let bin = temp.0.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join(format!("status_cli{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(env!("CARGO_BIN_EXE_status_cli"), &exe).unwrap();
+    let alias = bin.join(format!("codex-stt{}", std::env::consts::EXE_SUFFIX));
     fs::write(&alias, b"old").unwrap();
-    let out = setup_unlocked(&temp.0);
+    let out = setup_with(&exe, &temp.0);
     assert!(String::from_utf8(out.stdout).unwrap().contains("codex-stt: removed"));
     assert!(!alias.exists());
 }

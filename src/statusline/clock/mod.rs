@@ -131,7 +131,9 @@ mod tests {
     #[test]
     fn underlines_minutes_on_the_second_they_turn() {
         let frame = Frame { now: 0, bar_width: 0, tight: true };
-        assert!(cell(120_000, &frame).body.contains("\x1b[1;4"));
-        assert!(!cell(121_000, &frame).body.contains("\x1b[1;4"));
+        let digits = VALUE.bold();
+        let tail = |style, minutes, seconds| format!("{}{}", paint(style, minutes), paint(VALUE, seconds));
+        assert!(cell(120_000, &frame).body.ends_with(&tail(digits.underline(), "02", ":00")));
+        assert!(cell(121_000, &frame).body.ends_with(&tail(digits, "02", ":01")));
     }
 }

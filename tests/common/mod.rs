@@ -47,6 +47,28 @@ pub struct Output {
     pub head: String,
 }
 
+fn inherited_from_host(name: &str) -> bool {
+    const PREFIXES: [&str; 5] = ["STATUS_CLI_", "CLAUDE_", "CODEX_", "ANTHROPIC_", "CLICOLOR"];
+    const NAMES: [&str; 14] = [
+        "COLUMNS",
+        "DISABLE_AUTO_COMPACT",
+        "NO_COLOR",
+        "FORCE_COLOR",
+        "COLORTERM",
+        "TERM",
+        "TERM_PROGRAM",
+        "VTE_VERSION",
+        "CONEMUANSI",
+        "WT_SESSION",
+        "KONSOLE_VERSION",
+        "KITTY_WINDOW_ID",
+        "ZELLIJ",
+        "LANG",
+    ];
+    let name = name.to_ascii_uppercase();
+    PREFIXES.iter().any(|prefix| name.starts_with(prefix)) || name.starts_with("LC_") || NAMES.contains(&name.as_str())
+}
+
 pub fn run(temp: &TempDir, input: &str, columns: Option<usize>) -> Output {
     run_with(temp, input, columns, &[])
 }
@@ -57,24 +79,19 @@ pub fn run_raw(temp: &TempDir, input: &str, vars: &[(&str, &str)]) -> String {
 
 pub fn run_with(temp: &TempDir, input: &str, columns: Option<usize>, vars: &[(&str, &str)]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_status_cli"));
+    for (name, _) in std::env::vars_os() {
+        if inherited_from_host(&name.to_string_lossy()) {
+            cmd.env_remove(name);
+        }
+    }
     cmd.env("TMPDIR", &temp.0)
         .env("TEMP", &temp.0)
         .env("TMP", &temp.0)
-        .env_remove("COLUMNS")
-        .env_remove("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")
-        .env_remove("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
         .env("XDG_RUNTIME_DIR", &temp.0)
-        .env_remove("STATUS_CLI_LOG")
         .env("STATUS_CLI_LANG", "pt")
         .env("STATUS_CLI_ICONS", "plain")
         .env("STATUS_CLI_NO_AUTO_UPDATE", "1")
-        .env_remove("STATUS_CLI_COLOR")
-        .env_remove("STATUS_CLI_ASCII")
-        .env_remove("NO_COLOR")
-        .env_remove("TERM")
-        .env_remove("LANG")
-        .env_remove("LC_ALL")
-        .env_remove("LC_CTYPE")
+        .env("STATUS_CLI_NO_LIVE_USAGE", "1")
         .envs(vars.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
