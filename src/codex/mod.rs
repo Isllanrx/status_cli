@@ -181,8 +181,9 @@ pub fn resume_due(payload: &Payload, now: u64) -> Option<u64> {
 pub fn rate_limits(limits: &Value) -> RateLimits {
     let mut out = RateLimits::default();
     for (key, primary) in [("primary", true), ("secondary", false)] {
-        let Some(window) = window(&limits[key]) else { continue };
-        let short = limits[key]["window_minutes"].as_u64().map_or(primary, |minutes| minutes <= DAY_MINUTES);
+        let Some(mut window) = window(&limits[key]) else { continue };
+        window.window_minutes = limits[key]["window_minutes"].as_u64();
+        let short = window.window_minutes.map_or(primary, |minutes| minutes <= DAY_MINUTES);
         if short {
             out.five_hour = Some(window);
         } else {
@@ -198,7 +199,7 @@ fn context(used: Option<f64>, size: Option<f64>) -> ContextWindow {
         let remaining = (effective - (used - CONTEXT_BASELINE_TOKENS).max(0.0)) / effective;
         (effective > 0.0).then(|| (1.0 - remaining.clamp(0.0, 1.0)) * 100.0)
     });
-    ContextWindow { used_percentage, context_window_size: size }
+    ContextWindow { used_percentage, context_window_size: size, ..ContextWindow::default() }
 }
 
 fn codex_home() -> Option<PathBuf> {
@@ -252,7 +253,7 @@ fn tail_records(file: &Path) -> Result<Vec<Value>, Box<dyn Error>> {
 
 fn window(value: &Value) -> Option<Window> {
     let used = value["used_percent"].as_f64()?;
-    Some(Window { used_percentage: Some(used), resets_at: value["resets_at"].as_f64() })
+    Some(Window { used_percentage: Some(used), resets_at: value["resets_at"].as_f64(), window_minutes: None })
 }
 
 #[cfg(test)]

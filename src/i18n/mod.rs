@@ -12,6 +12,7 @@ pub struct Labels {
     pub model: &'static str,
     pub session: &'static str,
     pub week: &'static str,
+    pub month: &'static str,
     pub compact: &'static str,
     pub context: &'static str,
     pub quota: &'static str,
@@ -111,6 +112,7 @@ mod tests {
             let texts = [
                 labels.session,
                 labels.week,
+                labels.month,
                 labels.compact,
                 labels.context,
                 labels.quota,

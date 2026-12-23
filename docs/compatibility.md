@@ -1,8 +1,9 @@
 # Host compatibility
 
 What status_cli depends on in each host, where the host defines it, and what to re-check when a host updates.
-Verified on 2026-11-30 against Claude Code (CHANGELOG 2.1.332, `anthropics/claude-code` at `28dadce`), Antigravity
-CLI (CHANGELOG 1.5.20, `google-antigravity/antigravity-cli` at `461050d`) and Codex CLI (`openai/codex` at `945cf140`).
+Verified on 2026-12-22 against Claude Code (CHANGELOG 2.1.356, `anthropics/claude-code` at `7403d88`), Antigravity
+CLI (CHANGELOG 1.6.2, `google-antigravity/antigravity-cli` at `d394863`) and Codex CLI (`openai/codex` at `acf9ff281`,
+installed 0.174.0).
 Keep shallow clones of the three repositories side by side in one folder. Claude Code and agy publish only a
 CHANGELOG and examples, so their documentation is the contract; Codex is open source and `codex-rs` is the contract.
 
@@ -18,7 +19,7 @@ Docs: [statusline](https://code.claude.com/docs/en/statusline.md), [model-config
 | `model.id`, `model.display_name` | documented fields; the display format is not | `short_name` keeps words before `(`; `model.id` keys `modelSettings` |
 | `effort.level`, `fast_mode` | documented; `effort` absent for models without levels | badge only |
 | `rate_limits.five_hour`/`seven_day` `used_percentage`, `resets_at` (epoch seconds) | documented; only on subscription plans, after the first reply; "Claude Code drops a window once its `resets_at` time passes" | `Sessão`/`Semana`; a millisecond `resets_at` is converted; the shared store keeps a dropped window as 0% |
-| `context_window.used_percentage`, `context_window_size` | measured against the full model window, not the compact threshold | `Compactar` rebuilds the threshold |
+| `context_window.used_percentage`, `context_window_size`, `total_input_tokens`, `version` | since 2.1.336 `used_percentage` counts against the auto-compact window ("for the full window, use `total_input_tokens / context_window_size`"); before, against the full window | `Compactar` rebuilds the threshold; the semantics switch on `version` in `src/statusline/context.rs` |
 | `cost.total_duration_ms` | "accumulates across resumes and doesn't include time while the session isn't running" | `Tempo` caps it by the age of the parent `claude` process (Windows, Linux) |
 | `workspace.project_dir` | documented | project `.claude/settings*.json` lookup |
 | `COLUMNS` env | width for the script; the payload has no width | layout; status_cli keeps 8 columns spare (docs ask for 4) |
@@ -53,7 +54,7 @@ https://antigravity.google/docs/cli/.
 | quota reset card | `model.(*quotaResetCard).update` (Ghidra, agy 1.5.20): `y`/Enter start `startClaim`, `n`/Escape dismiss; visible only when idle with a quota-exhausted error and a claimable reset | typed input could redeem a banked reset |
 | status line trigger | `store.(*Manager).triggerStatusLineUpdate` is called only from `Manager.notify` (state changes); no timer | the wrapper redraws every 250 ms itself |
 | `Stop` hook | not fired after a 429 quota error (0 of 19 in the local logs) | why the resume lives in the wrapper, not in a hook |
-| subcommands | `agy --help`: `acp`, `agent(s)`, `changelog`, `conversations`, `help`, `install`, `mcp`, `mic-serve`, `models`, `plugin(s)`, `remote-control`, `update` | keep `SUBCOMMANDS` in `src/agy/launch.rs` in sync |
+| subcommands | `agy --help`: `acp`, `agent(s)`, `changelog`, `conversations`, `help`, `install`, `login`, `logout`, `mcp`, `mic-serve`, `models`, `plugin(s)`, `remote-control`, `server`, `update`, `usage` (`agentview` opens a TUI and stays wrapped; `--hub` serves the Web UI and is not wrapped) | keep `SUBCOMMANDS` in `src/agy/launch.rs` in sync |
 | plugin `~/.gemini/config/plugins/status_cli/{plugin.json,hooks.json}` (`SessionStart`, `PreInvocation`) | documented; hooks in settings.json are not loaded | guard; `agy plugin validate` warns that the name is not kebab-case |
 
 ## Codex CLI
@@ -140,7 +141,7 @@ agy or Claude Code payload field, capture a real payload into a temporary cache 
   Fixing both needs a claim on each rollout by the wrapper that reads it.
 - Codex on Windows starts `cmd /d /c codex <args>`: an argument with `&` or `|` and no spaces is split by `cmd`.
 - `status_cli --once`/`--watch` for Codex count the clock from the session start, the wrapper from the launch.
-- agy: `remaining_amount` buckets show no value; `cycle_mode` is not shown; a `quota` map with one malformed bucket
+- agy: `remaining_amount` buckets show no value; a `quota` map with one malformed bucket
   is dropped whole.
 - Claude Code on macOS: no parent-process lookup without starting `ps` every second, so a resumed session shows the
   accumulated `total_duration_ms`.

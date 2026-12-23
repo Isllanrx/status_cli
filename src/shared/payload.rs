@@ -20,12 +20,14 @@ pub struct Payload {
     #[serde(default, deserialize_with = "lenient")]
     pub transcript_path: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
+    pub version: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
     pub product: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     pub model: Option<Model>,
     #[serde(default, deserialize_with = "lenient")]
     pub effort: Option<Effort>,
-    #[serde(default, deserialize_with = "lenient")]
+    #[serde(default, alias = "cycle_mode", deserialize_with = "lenient")]
     pub execution_mode: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     pub agent_state: Option<String>,
@@ -88,6 +90,8 @@ pub struct Window {
     pub used_percentage: Option<f64>,
     #[serde(default, deserialize_with = "lenient")]
     pub resets_at: Option<f64>,
+    #[serde(default, deserialize_with = "count")]
+    pub window_minutes: Option<u64>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -121,6 +125,8 @@ pub struct ContextWindow {
     pub used_percentage: Option<f64>,
     #[serde(default, deserialize_with = "lenient")]
     pub context_window_size: Option<f64>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub total_input_tokens: Option<f64>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -184,6 +190,7 @@ impl Payload {
         if let Some(context) = &mut self.context_window {
             context.used_percentage = percent(context.used_percentage);
             context.context_window_size = positive(context.context_window_size);
+            context.total_input_tokens = positive(context.total_input_tokens);
         }
         self.terminal_width = self.terminal_width.map(|w| w.min(MAX_COLUMNS));
         self

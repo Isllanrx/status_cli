@@ -68,6 +68,12 @@ mod tests {
     }
 
     #[test]
+    fn agy_uses_cycle_mode() {
+        let json = r#"{"product":"antigravity","model":{"display_name":"Gemini 3"},"cycle_mode":"plan"}"#;
+        assert_eq!(line(json).as_deref(), Some("Gemini 3 Plan"));
+    }
+
+    #[test]
     fn fast_mode_adds_a_badge() {
         let json = r#"{"model":{"display_name":"Opus 5.5"},"effort":{"level":"high"},"fast_mode":true}"#;
         assert_eq!(line(json).as_deref(), Some("Opus 5.5 High · fast"));

@@ -9,6 +9,28 @@ pub const SHIM_VAR: &str = "STATUS_CLI_SHIM";
 pub const GUARD_VAR: &str = "STATUS_CLI_IN_CODEX";
 
 const PLAIN_FLAGS: [&str; 4] = ["-h", "--help", "-V", "--version"];
+const VALUE_FLAGS: [&str; 19] = [
+    "-c",
+    "--config",
+    "--enable",
+    "--disable",
+    "--remote",
+    "--remote-auth-token-env",
+    "-m",
+    "--model",
+    "--local-provider",
+    "-p",
+    "--profile",
+    "-s",
+    "--sandbox",
+    "-C",
+    "--cd",
+    "--add-dir",
+    "--env",
+    "-a",
+    "--ask-for-approval",
+];
+const IMAGE_FLAGS: [&str; 2] = ["-i", "--image"];
 const SUBCOMMANDS: [&str; 34] = [
     "help",
     "git-credential",
@@ -50,7 +72,25 @@ pub fn interactive(args: &[String]) -> bool {
     if args.iter().any(|arg| PLAIN_FLAGS.contains(&arg.as_str())) {
         return false;
     }
-    args.iter().find(|arg| !arg.starts_with('-')).is_none_or(|first| !SUBCOMMANDS.contains(&first.as_str()))
+    subcommand(args).is_none_or(|first| !SUBCOMMANDS.contains(&first))
+}
+
+fn subcommand(args: &[String]) -> Option<&str> {
+    let mut rest = args.iter().map(String::as_str).peekable();
+    while let Some(arg) = rest.next() {
+        if arg == "--" {
+            return None;
+        }
+        if !arg.starts_with('-') {
+            return Some(arg);
+        }
+        if VALUE_FLAGS.contains(&arg) {
+            rest.next();
+        } else if IMAGE_FLAGS.contains(&arg) {
+            while rest.next_if(|value| !value.starts_with('-')).is_some() {}
+        }
+    }
+    None
 }
 
 pub fn command(args: &[String], shim: Option<&Path>) -> Launch {
@@ -108,5 +148,21 @@ mod tests {
         assert!(!interactive(&args(&["login"])));
         assert!(!interactive(&args(&["--version"])));
         assert!(!interactive(&args(&["resume", "--help"])));
+    }
+
+    #[test]
+    fn option_values_are_not_taken_for_the_subcommand() {
+        let args = |line: &str| line.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        for flag in VALUE_FLAGS {
+            assert!(!interactive(&args(&format!("{flag} value exec ls"))), "{flag}");
+            assert!(interactive(&args(&format!("{flag} exec"))), "{flag}");
+        }
+        assert!(!interactive(&args("--config=k=v exec ls")));
+        assert!(!interactive(&args("--model=gpt-x exec ls")));
+        assert!(!interactive(&args("-mgpt-x exec ls")));
+        assert!(!interactive(&args("--image=a.png exec ls")));
+        assert!(!interactive(&args("-i a.png b.png --oss exec ls")));
+        assert!(interactive(&args("--image a.png exec")));
+        assert!(interactive(&args("-- exec")));
     }
 }

@@ -1,5 +1,6 @@
 use std::env;
-use std::io::{BufRead, BufReader, Write};
+use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -8,14 +9,17 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::claude::usage::Failure;
 use crate::shared::payload::{Host, Payload};
-use crate::shared::{hidden, postpone, schedule};
+use crate::shared::{hidden, postpone, schedule, telemetry};
 
 pub const COMMAND: &str = "usage-refresh";
 pub const SOURCE: &str = "live";
 pub const NO_LIVE_USAGE: &str = "STATUS_CLI_NO_LIVE_USAGE";
 const EVERY_MS: u64 = 60_000;
 const FAILED_MS: u64 = 5 * 60_000;
+const MAX_BACKOFF_MS: u64 = 30 * 60_000;
+const MAX_RETRY_AFTER_MS: u64 = 86_400_000;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const EXIT_GRACE: Duration = Duration::from_secs(3);
 
@@ -23,33 +27,79 @@ pub fn schedule_refresh(dir: &Path, host: Host, now: u64) {
     if env::var_os(NO_LIVE_USAGE).is_some() {
         return;
     }
-    schedule(dir, &stamp(host), EVERY_MS, now, "usage.live", &[COMMAND, host.name()]);
+    schedule(dir, &stamp(dir, host), claim_ms(host), now, "usage.live", &[COMMAND, host.name()]);
+}
+
+fn claim_ms(host: Host) -> u64 {
+    match host {
+        Host::Agy => crate::agy::TIMEOUT.as_millis() as u64 + EVERY_MS,
+        Host::Claude | Host::Codex => EVERY_MS,
+    }
 }
 
 pub fn refresh(dir: &Path, host: Host, now: u64) -> Result<String, String> {
+    let started = Instant::now();
     let fetched = match host {
         Host::Claude => crate::claude::usage::fetch(now),
-        Host::Codex => codex().map(Some),
-        Host::Agy => crate::agy::refresh(dir, now).map(Some),
+        Host::Codex => codex().map(Some).map_err(Failure::from),
+        Host::Agy => crate::agy::refresh(dir, now).map(Some).map_err(Failure::from),
     };
+    settle(dir, host, fetched, now, now + started.elapsed().as_millis() as u64)
+}
+
+fn settle(
+    dir: &Path,
+    host: Host,
+    fetched: Result<Option<Payload>, Failure>,
+    now: u64,
+    finished: u64,
+) -> Result<String, String> {
+    let stamp = stamp(dir, host);
+    let failures = dir.join(&stamp).with_extension("failures");
     match fetched {
         Ok(Some(payload)) => {
             super::record(dir, host, &payload, now);
+            forget(&failures);
+            postpone(dir, &stamp, finished + EVERY_MS, "usage.live");
             Ok(format!("{} usage refreshed", host.name()))
         }
         Ok(None) => {
-            postpone(dir, &stamp(host), now + FAILED_MS, "usage.live");
+            forget(&failures);
+            postpone(dir, &stamp, finished + FAILED_MS, "usage.live");
             Ok(format!("{}: no subscription login to read usage from", host.name()))
         }
-        Err(err) => {
-            postpone(dir, &stamp(host), now + FAILED_MS, "usage.live");
-            Err(err)
+        Err(failure) => {
+            let count = failed_before(&failures).saturating_add(1);
+            postpone(dir, &stamp, finished + backoff(count, failure.retry_after_ms), "usage.live");
+            telemetry::logged("usage.live", fs::write(&failures, count.to_string()));
+            Err(failure.message)
         }
     }
 }
 
-fn stamp(host: Host) -> String {
-    format!("live-{}.stamp", host.name())
+fn stamp(dir: &Path, host: Host) -> String {
+    let store = super::file(dir, host);
+    let name = store.file_stem().unwrap_or_default().to_string_lossy();
+    format!("{}.stamp", name.replacen("usage", "live", 1))
+}
+
+fn failed_before(file: &Path) -> u32 {
+    telemetry::read_optional("usage.live", file)
+        .and_then(|bytes| String::from_utf8_lossy(&bytes).trim().parse().ok())
+        .unwrap_or(0)
+}
+
+fn forget(file: &Path) {
+    if let Err(err) = fs::remove_file(file)
+        && err.kind() != ErrorKind::NotFound
+    {
+        telemetry::logged("usage.live", Err::<(), _>(err));
+    }
+}
+
+fn backoff(failures: u32, retry_after_ms: Option<u64>) -> u64 {
+    let doubled = FAILED_MS.saturating_mul(1 << failures.saturating_sub(1).min(10)).min(MAX_BACKOFF_MS);
+    doubled.max(retry_after_ms.unwrap_or(0).min(MAX_RETRY_AFTER_MS))
 }
 
 fn codex() -> Result<Payload, String> {
@@ -152,5 +202,36 @@ mod tests {
         assert_eq!((five.used_percentage, five.resets_at), (Some(4.0), Some(2_000_000_000.0)));
         assert_eq!(limits.seven_day.unwrap().used_percentage, Some(30.0));
         assert!(codex_payload(&json!({"rateLimits": {"primary": null}})).is_err());
+    }
+
+    fn due_at(dir: &Path, host: Host) -> u64 {
+        let text = fs::read_to_string(dir.join(stamp(dir, host))).unwrap();
+        text.split_whitespace().next().unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn failures_double_the_wait_up_to_the_cap_and_success_resets_it() {
+        let dir = env::temp_dir().join(format!("status_cli-live-backoff-{}", std::process::id()));
+        let fail = |retry_after_ms| {
+            let failure = Failure { message: "HTTP 429".to_owned(), retry_after_ms };
+            assert_eq!(settle(&dir, Host::Claude, Err(failure), 0, 1_000), Err("HTTP 429".to_owned()));
+            due_at(&dir, Host::Claude) - 1_000
+        };
+        let waits: Vec<u64> = (0..5).map(|_| fail(None) / 60_000).collect();
+        assert_eq!(waits, [5, 10, 20, 30, 30]);
+        assert_eq!(fail(Some(3_600_000)), 3_600_000);
+        assert!(settle(&dir, Host::Claude, Ok(None), 0, 1_000).is_ok());
+        assert_eq!(fail(Some(0)), FAILED_MS);
+        let payload = Payload::default();
+        assert!(settle(&dir, Host::Claude, Ok(Some(payload)), 0, 1_000).is_ok());
+        assert_eq!(due_at(&dir, Host::Claude), 1_000 + EVERY_MS);
+        assert_eq!(fail(None), FAILED_MS);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_agy_read_is_claimed_for_longer_than_it_may_run() {
+        assert!(claim_ms(Host::Agy) >= crate::agy::TIMEOUT.as_millis() as u64 + EVERY_MS);
+        assert_eq!(claim_ms(Host::Claude), EVERY_MS);
     }
 }

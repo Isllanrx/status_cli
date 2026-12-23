@@ -15,6 +15,8 @@ const TAIL_BYTES: u64 = 256 * 1024;
 const HEAD_BYTES: u64 = 64 * 1024;
 const DEFAULT_WINDOW: f64 = 200_000.0;
 const LONG_WINDOW: f64 = 1_000_000.0;
+const NATIVE_LONG: [&str; 6] =
+    ["claude-opus-5", "claude-sonnet-5", "claude-fable-", "claude-haiku-5-5", "claude-opus-4-7", "claude-opus-4-8"];
 const SDK_ENTRYPOINT: &str = "sdk-ts";
 const SYNTHETIC_MODEL: &str = "<synthetic>";
 const FAMILIES: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
@@ -79,11 +81,19 @@ fn turn(record: Option<&Value>) -> Payload {
     payload.effort = record["effort"].as_str().map(|level| Effort { level: level.to_owned() });
     let usage = &record["message"]["usage"];
     let counts: Vec<f64> = INPUT_KEYS.iter().filter_map(|key| usage[*key].as_f64()).collect();
-    let long = [id, record["requestedModel"].as_str()].into_iter().flatten().any(|m| m.to_lowercase().contains("[1m]"));
+    let requested = [id, record["requestedModel"].as_str()];
+    let long = requested.into_iter().flatten().any(|m| m.to_lowercase().contains("[1m]"))
+        || (std::env::var_os("CLAUDE_CODE_DISABLE_1M_CONTEXT").is_none() && id.is_some_and(native_long));
     let size = if long { LONG_WINDOW } else { DEFAULT_WINDOW };
     let used = (!counts.is_empty()).then(|| counts.iter().sum::<f64>() / size * 100.0);
-    payload.context_window = Some(ContextWindow { used_percentage: used, context_window_size: Some(size) });
+    payload.context_window =
+        Some(ContextWindow { used_percentage: used, context_window_size: Some(size), ..ContextWindow::default() });
     payload
+}
+
+fn native_long(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    NATIVE_LONG.iter().any(|prefix| id.starts_with(prefix))
 }
 
 pub fn model(id: &str) -> Model {
@@ -145,6 +155,12 @@ mod tests {
         assert_eq!(payload.model.and_then(|m| m.display_name).as_deref(), Some("Opus 5.5"));
         assert_eq!(payload.effort.map(|e| e.level).as_deref(), Some("medium"));
         let context = payload.context_window.unwrap();
+        assert_eq!((context.used_percentage, context.context_window_size), (Some(2.0), Some(1_000_000.0)));
+    }
+
+    #[test]
+    fn an_older_model_keeps_the_standard_window() {
+        let context = parse(&[assistant("claude-sonnet-4-5", false, 10_000)], None).payload.context_window.unwrap();
         assert_eq!((context.used_percentage, context.context_window_size), (Some(10.0), Some(200_000.0)));
     }
 

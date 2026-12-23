@@ -134,7 +134,7 @@ last row of the same terminal:
   review) are ignored. The model and effort come from the newest of the session's `turn_context` (once per turn) and
   `thread_settings_applied` event (written as soon as `/model` or the effort changes, `thread_settings.model` and
   `.reasoning_effort`), read incrementally past the 256 KB tail, so a switch shows before the next turn; limits are
-  matched by window length and context computed the way Codex shows it (12k baseline over
+  matched by window length (more than 8 days, like the 30-day `window_minutes: 43200`, shows as the month) and context computed the way Codex shows it (12k baseline over
   `model_context_window`; when a `token_count` carries no window, the usable window Codex derives from
   `models_cache.json` for the model, `context_window` or `config.toml`'s `model_context_window` capped at
   `max_context_window`, times `effective_context_window_percent`); until Codex writes
@@ -282,8 +282,12 @@ old 100% from another conversation doesn't stick.
 A host only learns about usage from its own API responses, so a reset the server applies on its own (an early or
 partial reset, a weekly limit refilled before `resets_at`) would stay hidden until the next reply. While a line is
 being drawn, status_cli therefore asks the host's own usage source every minute, in a detached
-`status_cli usage-refresh <host>` (one per host and machine, claimed through `live-<host>.stamp` in the cache folder;
-5 minutes after a failure or when there is nothing to read). The answer enters the shared file as the session `live`,
+`status_cli usage-refresh <host>` (claimed through `live-<host>.stamp` in the cache folder, one per account where
+`CLAUDE_CONFIG_DIR` or `CODEX_HOME` is set, as `live-<host>-<hash>.stamp`). The claim lasts until the next minute, or
+210 s for agy, whose query may run for 150 s, so a second one never starts beside it; a finished read sets the next
+one a minute later. When there is nothing to read it waits 5 minutes. Each consecutive failure doubles the wait (5,
+10, 20, then 30 minutes), a success resets it, and a longer `Retry-After` from a refused Claude request wins (up to a
+day); the failure count is kept beside the stamp in `live-<host>.failures`. The answer enters the shared file as the session `live`,
 so it wins like any session whose reading changed, and every open terminal (and the wrappers, which redraw every
 250 ms) shows it on the next frame:
 
@@ -291,7 +295,7 @@ so it wins like any session whose reading changed, and every open terminal (and 
 | --- | --- |
 | Claude Code | `GET https://api.anthropic.com/api/oauth/usage` (what `/usage` shows), `five_hour`/`seven_day` `utilization` and `resets_at`; `resets_at: null` is a window that hasn't started (0%) |
 | Codex CLI | `codex app-server` over stdio: `initialize`, then `account/rateLimits/read`, bucket `codex` of `rateLimitsByLimitId` (or `rateLimits`); the server exits when its stdin closes |
-| agy | `agy -p /usage --output-format json`: each bucket's `remaining_fraction` and `reset_time`; the same call refreshes `agy-quota-groups.json` |
+| agy | `agy usage --output-format json` (`agy -p /usage --output-format json` on versions without that subcommand): each bucket's `remaining_fraction` and `reset_time`; the same call refreshes `agy-quota-groups.json`. A plan that reports only informational groups without buckets is an empty result, not a failure |
 
 Codex and agy authenticate through their own CLI; status_cli never sees a credential. Claude Code has no such command,
 so the Claude request uses the login Claude Code keeps in `.credentials.json` under `CLAUDE_CONFIG_DIR` (or
@@ -305,15 +309,15 @@ so the Claude request uses the login Claude Code keeps in `.credentials.json` un
 - only the two percentages and reset times are kept.
 
 The endpoint is the one Claude Code's `/usage` calls and is not documented; if it changes, the request fails, the
-error goes to the error log every 5 minutes and the line keeps the host's own readings. `STATUS_CLI_NO_LIVE_USAGE`
+error goes to the error log at the backed-off cadence and the line keeps the host's own readings. `STATUS_CLI_NO_LIVE_USAGE`
 turns the live read off for every host. Child processes start without a console window on Windows.
 
 Model names and effort levels come straight from the host, so new models need no update. On agy, which bucket
 belongs to which model comes from agy itself: its status line payload only lists buckets by id, so status_cli keeps
-the groups that `agy -p "/usage" --output-format json` reports (for example "Gemini Models: Gemini Flash, Gemini Pro"
+the groups that `agy usage --output-format json` reports (for example "Gemini Models: Gemini Flash, Gemini Pro"
 with `gemini-5h` and `gemini-weekly`, "Claude and GPT models: Claude Opus, Claude Sonnet, GPT-OSS" with `3p-…`, and
 "Gemini 4 Argon" with only `gemini-argon-wtu-weekly`) in `agy-quota-groups.json` in the cache folder. That query costs
-no quota and starts no conversation, but takes 3 to 7 seconds, more than agy gives the status line, so it runs in
+no quota and starts no conversation, but can take from a few seconds to over a minute, more than agy gives the status line, so it runs in
 the minute-by-minute live refresh (see Live usage), which keeps both the groups and the quotas current. The model is matched to the group whose listed model (or group name) has all its words in
 the model name, or whose listed model contains every word of a short name such as `Orchestrator` (listed as
 `Orchestrator (Neon)`). Until the file exists, or for a model no group lists, the bucket
@@ -323,9 +327,11 @@ is used up "does not currently apply") shows `–` there. The segment follows a 
 only triggers when the agent changes state.
 Usage limits only exist on subscription plans and appear after the first reply; until then a segment shows `–`.
 
-Claude Code does not send its auto-compact threshold, and its `used_percentage` is measured against the model's full
-window, so `compactar` rebuilds the threshold the way the documentation and changelog describe it: the auto-compact
-window minus 33k tokens (967k on a 1M window). The window is resolved in Claude Code's order:
+Claude Code does not send its auto-compact threshold, so `compactar` rebuilds it the way the documentation and
+changelog describe it: the auto-compact window minus 33k tokens (967k on a 1M window, about 367k on the 400k `auto`
+window of current 1M models). Since 2.1.336 (payload `version`) `used_percentage` is measured against the auto-compact
+window and `total_input_tokens` is the context in tokens; when no window is configured the window is derived from the
+two (`total_input_tokens / used_percentage`). Older versions measure `used_percentage` against the full window. The window is resolved in Claude Code's order:
 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (`k`/`M` suffixes, raised to 100k and capped at 1M, ignored when it isn't a number),
 then the first settings file that sets one, searched from managed (`managed-settings.d/*.json`, then
 `managed-settings.json` in `C:\Program Files\ClaudeCode`, `/Library/Application Support/ClaudeCode` or
@@ -334,7 +340,7 @@ then the first settings file that sets one, searched from managed (`managed-sett
 `/autocompact` saves; matched by canonical ID, ignoring `[1m]` and date suffixes, `"auto"` meaning the default) beats
 the top-level `autoCompactWindow`. The window is capped at the model's context, and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`
 can only bring the threshold down. With `autoCompactEnabled: false` or `DISABLE_AUTO_COMPACT`, the segment shows the
-raw context as `contexto`. Not visible to status_cli: the `--autocompact` launch flag, `--settings`, and managed
+raw context as `contexto` (`total_input_tokens / context_window_size` on 2.1.336+). Not visible to status_cli: the `--autocompact` launch flag, `--settings`, and managed
 settings delivered by MDM, the registry or the claude.ai console.
 
 ## Usage limits for agents
@@ -497,7 +503,9 @@ Failures that do not stop the line (unreadable settings or caches, broken JSON o
 background refreshes and updates that failed, terminal writes in the Codex wrapper, invalid numeric environment
 variables) are appended as JSON Lines to `status_cli.log` in the cache folder (`%LOCALAPPDATA%\status_cli` on
 Windows, `$XDG_RUNTIME_DIR/status_cli` or `~/.cache/status_cli` elsewhere). Each line has `ts`, `pid`, `version`,
-`scope` and `error`. The file rotates to `status_cli.log.1` past 1 MiB, and a process does not repeat the same error
+`scope` and `error`. The file and `validation.jsonl` rotate past 4 MiB, keeping `.1` to `.3` (16 MiB per log); each line is written
+with a single write so concurrent processes never interleave. Stale `agy-feed-*.json` (1 day), `*.tmp<n>` and
+the old `agy-quota-groups.lock` (1 hour) are pruned with the session state. A process does not repeat the same error
 twice in a row. Missing optional files (a host that is not installed, a cache not written yet) are expected and not
 logged, and neither is a Windows `status_cli.old` that an open session still runs. `status_cli doctor` prints the path and the last five entries. `STATUS_CLI_LOG` is separate: it records every
 run with timings and is meant for profiling.

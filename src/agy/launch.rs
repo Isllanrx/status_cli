@@ -20,8 +20,8 @@ pub const RESUME_PROMPT: &str = "Your quota has reset. Continue where you left o
 const PROGRAM_VAR: &str = "STATUS_CLI_AGY";
 const FEED_PREFIX: &str = "agy-feed-";
 const RESUME_GRACE_MS: u64 = 60_000;
-const ONE_SHOT_FLAGS: [&str; 6] = ["h", "help", "version", "p", "print", "prompt"];
-const SUBCOMMANDS: [&str; 14] = [
+const ONE_SHOT_FLAGS: [&str; 7] = ["h", "help", "version", "p", "print", "prompt", "hub"];
+const SUBCOMMANDS: [&str; 18] = [
     "acp",
     "agent",
     "agents",
@@ -29,13 +29,17 @@ const SUBCOMMANDS: [&str; 14] = [
     "conversations",
     "help",
     "install",
+    "login",
+    "logout",
     "mcp",
     "mic-serve",
     "models",
     "plugin",
     "plugins",
     "remote-control",
+    "server",
     "update",
+    "usage",
 ];
 
 pub fn interactive(args: &[String]) -> bool {
@@ -178,6 +182,11 @@ mod tests {
         assert!(!interactive(&args(&["--version"])));
         assert!(!interactive(&args(&["plugin", "list"])));
         assert!(!interactive(&args(&["update"])));
+        for command in ["usage", "server", "login", "logout"] {
+            assert!(!interactive(&args(&[command])), "{command}");
+        }
+        assert!(!interactive(&args(&["--hub", "--hub-port", "0"])));
+        assert!(interactive(&args(&["agentview"])));
     }
 
     #[test]

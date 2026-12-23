@@ -40,9 +40,11 @@ pub fn read(payload: &Payload, now: u64, session: &mut Session, groups: Option<&
             let limits = payload.rate_limits.as_ref();
             let five = limits.and_then(|l| l.five_hour.as_ref());
             let week = limits.and_then(|l| l.seven_day.as_ref());
+            let span = week.and_then(|w| w.window_minutes).map_or(SEVEN_DAYS_MS, |minutes| minutes * 60_000);
+            let long = if span > SEVEN_DAYS_MS + DAY_MS { labels().month } else { labels().week };
             vec![
                 quota(labels().session, used(five), resets_at(five), Some(FIVE_HOURS_MS), true, false),
-                quota(labels().week, used(week), resets_at(week), Some(SEVEN_DAYS_MS), false, false),
+                quota(long, used(week), resets_at(week), Some(span), false, false),
             ]
         }
         Host::Agy => {
@@ -98,7 +100,7 @@ impl Quota {
 
     pub fn cell(&self, frame: &Frame) -> Cell {
         let icons = caps().icons;
-        let icon = if self.label == labels().week { icons.week() } else { icons.session() };
+        let icon = if [labels().week, labels().month].contains(&self.label) { icons.week() } else { icons.session() };
         Cell { icon, head: paint(LABEL, title(self.label)), body: self.body(frame) }
     }
 
@@ -116,7 +118,10 @@ impl Quota {
         if let Some(to_full) = self.runs_out_in(frame.now) {
             out += &paint(heat(100.0).bold(), format_args!(" {} {}", caps().glyphs.exhaust, duration(to_full)));
         }
-        if let Some(age) = self.changed_at.map(|at| frame.now.saturating_sub(at)).filter(|age| *age >= STALE_MS) {
+        let started = self.resets_at.is_some();
+        if let Some(age) =
+            self.changed_at.map(|at| frame.now.saturating_sub(at)).filter(|age| started && *age >= STALE_MS)
+        {
             out += &paint(SOFT, format_args!(" · {}", title(&labels().age.replace("{}", &duration(age)))));
         }
         out
@@ -155,6 +160,26 @@ mod tests {
         };
         assert_eq!(render(NOW - 12 * 60_000), ["Sessão 72% ↻ 1h30m · Sem Mudança Há 12m", "Semana 31%"]);
         assert_eq!(render(NOW - 9 * 60_000), ["Sessão 72% ↻ 1h30m", "Semana 31%"]);
+    }
+
+    #[test]
+    fn a_window_cleared_by_its_reset_shows_no_age() {
+        let json = r#"{"rate_limits":{"five_hour":{"used_percentage":0,"resets_at":0},
+                       "seven_day":{"used_percentage":31,"resets_at":9000}}}"#;
+        let frame = Frame { now: NOW, bar_width: 0, tight: false };
+        let mut payload = parse(json);
+        payload.usage_changed_at = Some(NOW - 12 * 60_000);
+        let mut session = Session::detached(NOW);
+        let shown: Vec<String> =
+            read(&payload, NOW, &mut session, None).iter().map(|q| flat(&q.cell(&frame))).collect();
+        assert_eq!(shown, ["Sessão 0%", "Semana 31%"]);
+    }
+
+    #[test]
+    fn a_thirty_day_window_is_labelled_as_the_month() {
+        let json = r#"{"product":"codex","rate_limits":{"seven_day":{"used_percentage":31,"resets_at":9000,
+                       "window_minutes":43200}}}"#;
+        assert_eq!(lines(json, false)[1], "Mês 31%");
     }
 
     #[test]

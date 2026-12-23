@@ -14,9 +14,23 @@ const MAX_SECONDS: &str = "15";
 const CREDENTIALS: &str = ".credentials.json";
 const TOKEN_CHARS: &[u8] = b"-._~+/=";
 
-pub fn fetch(now: u64) -> Result<Option<Payload>, String> {
+const WRITE_OUT: &str = "\\n%{http_code} %header{retry-after}";
+
+#[derive(Debug, PartialEq)]
+pub struct Failure {
+    pub message: String,
+    pub retry_after_ms: Option<u64>,
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Failure { message, retry_after_ms: None }
+    }
+}
+
+pub fn fetch(now: u64) -> Result<Option<Payload>, Failure> {
     let Some(token) = token(now)? else { return Ok(None) };
-    parse(&request(&token)?).map(Some)
+    Ok(Some(parse(response(&request(&token)?)?)?))
 }
 
 fn token(now: u64) -> Result<Option<String>, String> {
@@ -44,8 +58,8 @@ fn usable(oauth: &Value, now: u64) -> Result<Option<String>, String> {
 
 fn request(token: &str) -> Result<Vec<u8>, String> {
     let mut child = hidden(Command::new("curl"))
-        .args(["--silent", "--show-error", "--fail", "--proto", "=https", "--max-redirs", "0"])
-        .args(["--max-time", MAX_SECONDS, "--config", "-"])
+        .args(["--silent", "--show-error", "--proto", "=https", "--max-redirs", "0"])
+        .args(["--max-time", MAX_SECONDS, "--write-out", WRITE_OUT, "--config", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -69,6 +83,20 @@ fn request(token: &str) -> Result<Vec<u8>, String> {
     Ok(out.stdout)
 }
 
+fn response(output: &[u8]) -> Result<&[u8], Failure> {
+    let split =
+        output.iter().rposition(|byte| *byte == b'\n').ok_or_else(|| "curl reported no HTTP status".to_owned())?;
+    let trailer = String::from_utf8_lossy(&output[split + 1..]);
+    let (status, retry_after) = trailer.split_once(' ').unwrap_or((&trailer, ""));
+    if status.len() == 3 && status.starts_with('2') {
+        return Ok(&output[..split]);
+    }
+    Err(Failure {
+        message: format!("Claude usage request failed: HTTP {status}"),
+        retry_after_ms: retry_after.trim().parse::<u64>().ok().map(|seconds| seconds.saturating_mul(1000)),
+    })
+}
+
 fn parse(body: &[u8]) -> Result<Payload, String> {
     let value: Value = serde_json::from_slice(body).map_err(|err| format!("unreadable Claude usage: {err}"))?;
     let window = |key: &str| {
@@ -78,7 +106,7 @@ fn parse(body: &[u8]) -> Result<Payload, String> {
             Some(at) => parse_utc_millis(at)? as f64 / 1000.0,
             None => 0.0,
         };
-        Some(Window { used_percentage: Some(used), resets_at: Some(resets_at) })
+        Some(Window { used_percentage: Some(used), resets_at: Some(resets_at), window_minutes: None })
     };
     let limits = RateLimits { five_hour: window("five_hour"), seven_day: window("seven_day") };
     if limits.five_hour.is_none() && limits.seven_day.is_none() {
@@ -102,6 +130,17 @@ mod tests {
         let week = limits.seven_day.unwrap();
         assert_eq!((week.used_percentage, week.resets_at), (Some(0.0), Some(0.0)));
         assert!(parse(br#"{"error":"x"}"#).is_err());
+    }
+
+    #[test]
+    fn a_refused_request_keeps_its_status_and_retry_after() {
+        assert_eq!(response(b"{\n}\n200 "), Ok(&b"{\n}"[..]));
+        let limited = response(b"{}\n429 30").unwrap_err();
+        assert_eq!(limited.retry_after_ms, Some(30_000));
+        assert!(limited.message.ends_with("HTTP 429"));
+        let dated = response(b"\n503 Wed, 21 Oct 2026 07:28:00 GMT").unwrap_err();
+        assert_eq!(dated.retry_after_ms, None);
+        assert!(response(b"").is_err());
     }
 
     #[test]

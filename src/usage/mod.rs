@@ -33,7 +33,15 @@ struct Store {
 }
 
 pub fn share(dir: &Path, payload: &Payload, now: u64) -> Payload {
-    let merged = update(dir, payload.host(), payload.session_key(), payload, now);
+    shared(dir, payload.session_key(), payload, now)
+}
+
+pub fn view(dir: &Path, payload: &Payload, now: u64) -> Payload {
+    shared(dir, None, payload, now)
+}
+
+fn shared(dir: &Path, source: Option<String>, payload: &Payload, now: u64) -> Payload {
+    let merged = update(dir, payload.host(), source, payload, now);
     let mut shared = payload.clone();
     apply(&mut shared, &merged.shared, now);
     shared
@@ -77,20 +85,26 @@ fn readings(payload: &Payload, now: u64) -> Readings {
     let mut out = Readings::new();
     if let Some(limits) = &payload.rate_limits {
         for (key, window) in [("five_hour", &limits.five_hour), ("seven_day", &limits.seven_day)] {
-            if let Some(Window { used_percentage: Some(used), resets_at: Some(resets_at) }) = window {
-                out.insert(
-                    key.to_owned(),
-                    Reading { used: *used, resets_at: (resets_at * 1000.0) as u64, changed_at: now },
-                );
+            if let Some(Window { used_percentage: Some(used), resets_at, .. }) = window {
+                out.extend(observed(key, *used, resets_at.map(|at| (at * 1000.0) as u64), now));
             }
         }
     }
     for (key, quota) in payload.quota.iter().flatten() {
-        if let (Some(used), Some(resets_at)) = (quota.used(), quota.resets_at(now)) {
-            out.insert(key.clone(), Reading { used, resets_at, changed_at: now });
+        if let Some(used) = quota.used() {
+            out.extend(observed(key, used, quota.resets_at(now), now));
         }
     }
     out
+}
+
+fn observed(key: &str, used: f64, resets_at: Option<u64>, now: u64) -> Option<(String, Reading)> {
+    let resets_at = match resets_at {
+        Some(at) => at,
+        None if used <= 0.0 => NOT_STARTED,
+        None => return None,
+    };
+    Some((key.to_owned(), Reading { used, resets_at, changed_at: now }))
 }
 
 fn merge(stored: &Store, source: Option<String>, current: Readings, now: u64) -> Store {
@@ -110,8 +124,10 @@ fn merge(stored: &Store, source: Option<String>, current: Readings, now: u64) ->
         stored.sources.iter().map(|(k, r)| (k.clone(), live(r))).filter(|(_, r)| !r.is_empty()).collect();
     let previous = source.as_ref().map(|source| stored.sources.get(source).cloned().unwrap_or_default());
     let mut reported = Readings::new();
+    let authoritative = source.as_deref() == Some(live::SOURCE);
     for (key, reading) in current {
-        let last = previous.as_ref().and_then(|p| p.get(&key)).filter(|old| same(old, &reading));
+        let prior = previous.as_ref().and_then(|p| p.get(&key));
+        let last = prior.filter(|old| same(old, &reading));
         let changed = previous.is_some() && last.is_none();
         if reading.resets_at == NOT_STARTED {
             if changed {
@@ -124,9 +140,13 @@ fn merge(stored: &Store, source: Option<String>, current: Readings, now: u64) ->
             continue;
         }
         let known = shared.get(&key);
+        let owner = known.is_some_and(|known| {
+            prior.is_some_and(|prior| same(prior, known)) || (authoritative && !same_window(known, &reading))
+        });
         let mut next = match known {
-            Some(known) if newer_window(known, &reading) => *known,
-            Some(known) if !changed && !newer_window(&reading, known) => *known,
+            Some(known) if !changed && known.resets_at != NOT_STARTED => *known,
+            Some(known) if owner || newer_window(&reading, known) => reading,
+            Some(known) if newer_window(known, &reading) || known.used >= reading.used => *known,
             _ => reading,
         };
         next.changed_at = match known {
@@ -147,7 +167,11 @@ fn merge(stored: &Store, source: Option<String>, current: Readings, now: u64) ->
 }
 
 fn same(a: &Reading, b: &Reading) -> bool {
-    a.used == b.used && a.resets_at.abs_diff(b.resets_at) <= SAME_WINDOW_MS
+    a.used == b.used && same_window(a, b)
+}
+
+fn same_window(a: &Reading, b: &Reading) -> bool {
+    a.resets_at.abs_diff(b.resets_at) <= SAME_WINDOW_MS
 }
 
 fn newer_window(a: &Reading, b: &Reading) -> bool {
@@ -169,9 +193,11 @@ fn apply(payload: &mut Payload, merged: &Readings, now: u64) {
             let limits = payload.rate_limits.get_or_insert_with(RateLimits::default);
             for (key, slot) in [("five_hour", &mut limits.five_hour), ("seven_day", &mut limits.seven_day)] {
                 if let Some(reading) = merged.get(key) {
+                    let window_minutes = slot.as_ref().and_then(|window| window.window_minutes);
                     *slot = Some(Window {
                         used_percentage: Some(reading.used),
                         resets_at: Some(reading.resets_at as f64 / 1000.0),
+                        window_minutes,
                     });
                 }
             }
@@ -224,10 +250,38 @@ mod tests {
     }
 
     #[test]
-    fn a_new_terminal_reports_a_fresh_reading() {
+    fn a_new_terminal_raises_but_never_lowers_the_same_window() {
         let stored = store("old", "seven_day", reading(40.0, NOW + 3_600_000));
-        let merged = merge(&stored, Some("new".to_owned()), one("seven_day", reading(38.0, NOW + 3_600_000)), NOW);
-        assert_eq!(merged.shared["seven_day"].used, 38.0);
+        let lower = merge(&stored, Some("new".to_owned()), one("seven_day", reading(38.0, NOW + 3_600_000)), NOW);
+        assert_eq!(lower.shared["seven_day"].used, 40.0);
+        let higher = merge(&stored, Some("new".to_owned()), one("seven_day", reading(42.0, NOW + 3_600_000)), NOW);
+        assert_eq!(higher.shared["seven_day"].used, 42.0);
+    }
+
+    #[test]
+    fn a_lagging_terminal_does_not_lower_a_newer_live_reading() {
+        let mut stored = store(live::SOURCE, "five_hour", reading(45.0, NOW + 3_600_000));
+        stored.sources.insert("lagging".to_owned(), one("five_hour", reading(43.0, NOW + 3_600_000)));
+        let merged = merge(&stored, Some("lagging".to_owned()), one("five_hour", reading(44.0, NOW + 3_600_000)), NOW);
+        assert_eq!(merged.shared["five_hour"].used, 45.0);
+        let live = merge(&merged, Some(live::SOURCE.to_owned()), one("five_hour", reading(46.0, NOW + 3_600_000)), NOW);
+        assert_eq!(live.shared["five_hour"].used, 46.0);
+    }
+
+    #[test]
+    fn the_source_that_wrote_a_window_can_move_its_reset_earlier() {
+        let stored = store("a", "five_hour", reading(100.0, NOW + 5 * 3_600_000));
+        let early = reading(3.0, NOW + 3_600_000);
+        let merged = merge(&stored, Some("a".to_owned()), one("five_hour", early), NOW);
+        assert_eq!(merged.shared["five_hour"], early);
+        let mut lagging = merged.clone();
+        lagging.sources.insert("b".to_owned(), one("five_hour", reading(100.0, NOW + 5 * 3_600_000)));
+        let stale = merge(&lagging, Some("b".to_owned()), one("five_hour", reading(100.0, NOW + 5 * 3_600_000)), NOW);
+        assert_eq!(stale.shared["five_hour"], early);
+        let other = merge(&stored, Some("c".to_owned()), one("five_hour", early), NOW);
+        assert_eq!(other.shared["five_hour"].used, 100.0);
+        let live = merge(&stored, Some(live::SOURCE.to_owned()), one("five_hour", early), NOW);
+        assert_eq!(live.shared["five_hour"], early);
     }
 
     #[test]
@@ -321,6 +375,25 @@ mod tests {
         let second = share(&dir, &parse(&json(0.9)), NOW);
         let remaining = second.quota.unwrap()["gemini-5h"].remaining_fraction.unwrap();
         assert!((remaining - 0.6).abs() < 1e-9);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_agy_bucket_without_reset_is_idle_when_full_and_follows_the_store_when_empty() {
+        let dir = std::env::temp_dir().join(format!("status_cli-usage-agy-idle-{}", std::process::id()));
+        let bucket = |conversation: &str, body: &str| {
+            parse(&format!(
+                r#"{{"product":"antigravity","conversation_id":"{conversation}","quota":{{"3p-5h":{body}}}}}"#
+            ))
+        };
+        let remaining = |p: &Payload| p.quota.as_ref().unwrap()["3p-5h"].remaining_fraction.unwrap();
+        share(&dir, &bucket("busy", r#"{"remaining_fraction":0.6,"reset_in_seconds":3600}"#), NOW);
+        let idle = share(&dir, &bucket("idle", r#"{"remaining_fraction":1}"#), NOW);
+        assert_eq!(remaining(&idle), 1.0);
+        let newer = share(&dir, &bucket("busy", r#"{"remaining_fraction":0.5,"reset_in_seconds":3600}"#), NOW + 1);
+        let exhausted = share(&dir, &bucket("stuck", r#"{"remaining_fraction":0,"reset_in_seconds":0}"#), NOW + 2);
+        assert!((remaining(&newer) - 0.5).abs() < 1e-9);
+        assert!((remaining(&exhausted) - 0.5).abs() < 1e-9);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

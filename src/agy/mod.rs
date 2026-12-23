@@ -8,8 +8,8 @@ use std::env;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::thread;
+use std::process::{Child, Command, Output, Stdio};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,11 @@ use crate::shared::state::write_atomic;
 use crate::shared::telemetry;
 
 const FILE: &str = "agy-quota-groups.json";
-const TIMEOUT: Duration = Duration::from_secs(60);
+pub const TIMEOUT: Duration = Duration::from_secs(150);
+const USAGE_ARGS: [&str; 3] = ["usage", "--output-format", "json"];
+const PRINT_ARGS: [&str; 4] = ["-p", "/usage", "--output-format", "json"];
+const UNKNOWN_COMMAND: [&str; 4] =
+    ["unknown command", "unknown subcommand", "unrecognized command", "flags provided but not defined"];
 const MODELS_PREFIX: &str = "Models within this group:";
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -73,24 +77,44 @@ pub fn load(dir: &Path) -> Option<Groups> {
 }
 
 pub fn refresh(dir: &Path, now: u64) -> Result<Payload, String> {
-    let mut child = hidden(Command::new("agy"))
-        .args(["-p", "/usage", "--output-format", "json"])
-        .current_dir(env::temp_dir())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| format!("could not start agy: {err}"))?;
-    let output = collect(&mut child)?;
-    let value: Value = serde_json::from_slice(&output).map_err(|err| format!("unreadable agy /usage output: {err}"))?;
-    let groups = Groups { fetched_at: now, groups: parse(&value) };
-    if groups.groups.is_empty() {
-        return Err("agy /usage returned no quota groups".to_owned());
+    let mut output = run(&USAGE_ARGS)?;
+    if unknown_command(output.status.success(), &String::from_utf8_lossy(&output.stderr)) {
+        output = run(&PRINT_ARGS)?;
     }
-    let json = serde_json::to_vec(&groups).map_err(|err| err.to_string())?;
+    let value: Value =
+        serde_json::from_slice(&output.stdout).map_err(|err| format!("unreadable agy usage output: {err}"))?;
+    let json = serde_json::to_vec(&summary(&value, now)?).map_err(|err| err.to_string())?;
     fs::create_dir_all(dir).map_err(|err| err.to_string())?;
     write_atomic(&dir.join(FILE), &json).map_err(|err| err.to_string())?;
     Ok(quotas(&value))
+}
+
+fn run(args: &[&str]) -> Result<Output, String> {
+    let mut child = hidden(Command::new("agy"))
+        .args(args)
+        .current_dir(env::temp_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("could not start agy: {err}"))?;
+    collect(&mut child)
+}
+
+fn unknown_command(success: bool, stderr: &str) -> bool {
+    let stderr = stderr.to_ascii_lowercase();
+    !success && UNKNOWN_COMMAND.iter().any(|marker| stderr.contains(marker))
+}
+
+fn summary(value: &Value, now: u64) -> Result<Groups, String> {
+    let groups = parse(value);
+    let informational = value["command"]["data"]["groups"].as_array().is_some_and(|raw| {
+        !raw.is_empty() && raw.iter().all(|group| group["buckets"].as_array().is_none_or(Vec::is_empty))
+    });
+    if groups.is_empty() && !informational {
+        return Err("agy usage returned no quota groups".to_owned());
+    }
+    Ok(Groups { fetched_at: now, groups })
 }
 
 fn quotas(value: &Value) -> Payload {
@@ -105,25 +129,32 @@ fn quotas(value: &Value) -> Payload {
     Payload { product: Some("antigravity".to_owned()), quota: Some(quota), ..Payload::default() }.validated()
 }
 
-fn collect(child: &mut Child) -> Result<Vec<u8>, String> {
-    let mut stdout = child.stdout.take().ok_or("agy stdout unavailable")?;
-    let reader = thread::spawn(move || {
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).map(|_| bytes)
-    });
+fn collect(child: &mut Child) -> Result<Output, String> {
+    let stdout = drain(child.stdout.take().ok_or("agy stdout unavailable")?);
+    let stderr = drain(child.stderr.take().ok_or("agy stderr unavailable")?);
     let started = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() < TIMEOUT => thread::sleep(Duration::from_millis(200)),
             Ok(None) => {
                 telemetry::logged("agy.usage", child.kill().and_then(|()| child.wait()));
-                return Err(format!("agy /usage took longer than {}s", TIMEOUT.as_secs()));
+                return Err(format!("agy usage took longer than {}s", TIMEOUT.as_secs()));
             }
             Err(err) => return Err(err.to_string()),
         }
-    }
-    reader.join().map_err(|_| "agy output reader failed".to_owned())?.map_err(|err| err.to_string())
+    };
+    let joined = |pipe: JoinHandle<std::io::Result<Vec<u8>>>| {
+        pipe.join().map_err(|_| "agy output reader failed".to_owned())?.map_err(|err| err.to_string())
+    };
+    Ok(Output { status, stdout: joined(stdout)?, stderr: joined(stderr)? })
+}
+
+fn drain(mut pipe: impl Read + Send + 'static) -> JoinHandle<std::io::Result<Vec<u8>>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes).map(|_| bytes)
+    })
 }
 
 fn parse(value: &Value) -> Vec<Group> {
@@ -221,5 +252,23 @@ mod tests {
         assert_eq!(quota["gemini-5h"].used(), Some(75.0));
         assert_eq!(quota["gemini-5h"].resets_at(0), Some(1_796_236_727_000));
         assert!(quota["3p-5h"].disabled);
+    }
+
+    #[test]
+    fn only_an_unknown_subcommand_falls_back_to_print_mode() {
+        assert!(unknown_command(false, "Error: unknown command \"usage\" for \"agy\""));
+        assert!(unknown_command(false, "flags provided but not defined: -output-format"));
+        assert!(!unknown_command(false, "could not fetch usage: not logged in"));
+        assert!(!unknown_command(true, "unknown command"));
+    }
+
+    #[test]
+    fn a_summary_of_only_informational_groups_is_valid_and_empty() {
+        let read = |text: &str| summary(&serde_json::from_str(text).unwrap(), 7);
+        let informational = r#"{"command":{"data":{"groups":[{"name":"Gemini Models","description":"Unlimited"}]}}}"#;
+        assert_eq!(read(informational), Ok(Groups { fetched_at: 7, groups: Vec::new() }));
+        assert!(read(r#"{"command":{"data":{"groups":[]}}}"#).is_err());
+        assert!(read(r#"{"error":"x"}"#).is_err());
+        assert_eq!(read(USAGE).unwrap().groups.len(), 3);
     }
 }

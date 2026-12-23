@@ -69,35 +69,55 @@ pub fn run(host: Host, dir: &Path, now: u64) -> Option<String> {
 }
 
 fn usage(host: Host, input: &Input, dir: &Path, now: u64) -> Option<Usage> {
-    let usage = if host == Host::Codex {
-        let payload = input
-            .transcript_path
-            .as_deref()
-            .and_then(|path| telemetry::logged("guard.session", codex::parse_session(Path::new(path))))
-            .filter(|payload| payload.rate_limits.is_some())
-            .or_else(|| telemetry::logged("guard.session", codex::Reader::latest().read(now)))?
-            .validated();
-        let limits = payload.rate_limits?;
-        let reading = |window: Option<Window>| {
-            let window = window?;
-            Some(Reading { pct: window.used_percentage?, resets_at: window.resets_at.map(|s| (s * 1000.0) as u64) })
-        };
-        Usage { session: reading(limits.five_hour), week: reading(limits.seven_day) }
-    } else {
-        let key = Payload {
-            session_id: input.session_id.clone(),
-            conversation_id: input.conversation_id.clone(),
-            product: (host == Host::Agy).then(|| "antigravity".to_owned()),
-            ..Payload::default()
-        }
-        .session_key()?;
-        let session: Vec<&str> = ALL.iter().flat_map(|l| [l.session, l.quota]).collect();
-        let week: Vec<&str> = ALL.iter().map(|l| l.week).collect();
-        Usage { session: state::read(dir, &key, &session), week: state::read(dir, &key, &week) }
+    let identity = Payload {
+        session_id: input.session_id.clone(),
+        conversation_id: input.conversation_id.clone(),
+        product: match host {
+            Host::Claude => None,
+            Host::Codex => Some("codex".to_owned()),
+            Host::Agy => Some("antigravity".to_owned()),
+        },
+        ..Payload::default()
     };
-    let current = |reading: Option<Reading>| reading.filter(|r| r.resets_at.is_none_or(|at| at > now));
+    let shared = match host {
+        Host::Claude => Some(super::view(dir, &identity, now)),
+        Host::Codex => {
+            let rollout = input
+                .transcript_path
+                .as_deref()
+                .and_then(|path| telemetry::logged("guard.session", codex::parse_session(Path::new(path))))
+                .filter(|payload| payload.rate_limits.is_some())
+                .or_else(|| telemetry::logged("guard.session", codex::Reader::latest().read(now)));
+            Some(super::view(dir, &rollout.map_or(identity.clone(), Payload::validated), now))
+        }
+        Host::Agy => None,
+    };
+    let limits = shared.and_then(|payload| payload.rate_limits);
+    let usage = match limits {
+        Some(limits) if limits.five_hour.is_some() || limits.seven_day.is_some() => {
+            Usage { session: window(limits.five_hour), week: window(limits.seven_day) }
+        }
+        _ => {
+            let key = identity.session_key()?;
+            let session: Vec<&str> = ALL.iter().flat_map(|l| [l.session, l.quota]).collect();
+            let week: Vec<&str> = ALL.iter().map(|l| l.week).collect();
+            Usage { session: state::read(dir, &key, &session), week: state::read(dir, &key, &week) }
+        }
+    };
+    let current = |reading: Option<Reading>| {
+        reading.map(|r| match r.resets_at {
+            Some(at) if at <= now => Reading { pct: 0.0, resets_at: None },
+            _ => r,
+        })
+    };
     let usage = Usage { session: current(usage.session), week: current(usage.week) };
     (usage.session.is_some() || usage.week.is_some()).then_some(usage)
+}
+
+fn window(window: Option<Window>) -> Option<Reading> {
+    let window = window?;
+    let resets_at = window.resets_at.map(|s| (s * 1000.0) as u64).filter(|at| *at > 0);
+    Some(Reading { pct: window.used_percentage?, resets_at })
 }
 
 impl Usage {
@@ -242,8 +262,32 @@ mod tests {
         let input = Input { session_id: Some("abc".to_owned()), ..Input::default() };
         let read = super::usage(Host::Claude, &input, &dir, NOW).unwrap();
         assert_eq!(read.session.map(|r| r.pct), Some(91.0));
-        assert!(read.week.is_none());
+        assert_eq!(read.week.map(|r| (r.pct, r.resets_at)), Some((0.0, None)));
         assert!(super::usage(Host::Agy, &input, &dir, NOW).is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_new_session_reads_the_shared_store_and_an_expired_window_reads_zero() {
+        let dir = std::env::temp_dir().join(format!("status_cli-guard-shared-{}", std::process::id()));
+        let line = format!(
+            r#"{{"session_id":"busy","rate_limits":{{"five_hour":{{"used_percentage":64,"resets_at":{}}},"seven_day":{{"used_percentage":30,"resets_at":{}}}}}}}"#,
+            (NOW + 60_000) / 1000,
+            (NOW + 86_400_000) / 1000
+        );
+        crate::usage::share(&dir, &crate::shared::payload::parse(&line), NOW);
+        let input = Input { session_id: Some("fresh".to_owned()), ..Input::default() };
+        let read = super::usage(Host::Claude, &input, &dir, NOW).unwrap();
+        assert_eq!(
+            read.summary(Level::Fine, NOW),
+            "status_cli: sessão 64% (reinicia em 1m), semana 30% (reinicia em 1d0h)."
+        );
+        let later = super::usage(Host::Claude, &input, &dir, NOW + 120_000).unwrap();
+        assert_eq!(later.session.as_ref().map(|r| (r.pct, r.resets_at)), Some((0.0, None)));
+        assert_eq!(
+            later.summary(Level::Fine, NOW + 120_000),
+            "status_cli: sessão 0%, semana 30% (reinicia em 23h58m)."
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
