@@ -14,7 +14,7 @@ here=$(pwd -P)
 dir="$CLAUDE_CONFIG_DIR/projects/$(printf '%s' "$here" | sed 's/[^a-zA-Z0-9]/-/g')"
 mkdir -p "$dir"
 sleep 2
-printf '{"type":"queue-operation","timestamp":"2026-12-04T19:29:43.794Z","sessionId":"rs-1"}\n{"type":"assistant","entrypoint":"sdk-ts","cwd":"%s","sessionId":"rs-1","isSidechain":false,"effort":"high","message":{"model":"claude-opus-5-5","usage":{"input_tokens":40000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}\n' "$here" > "$dir/rs-1.jsonl"
+printf '{"type":"queue-operation","timestamp":"2026-12-04T19:29:43.794Z","sessionId":"rs-1"}\n{"type":"assistant","entrypoint":"sdk-ts","cwd":"%s","sessionId":"rs-1","isSidechain":false,"effort":"high","message":{"model":"claude-opus-5-5","usage":{"input_tokens":300000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}\n' "$here" > "$dir/rs-1.jsonl"
 printf WROTE
 sleep 3
 exit 3
@@ -66,7 +66,7 @@ fn the_claude_rs_wrapper_follows_the_session_transcript() {
     assert_eq!(code, 3);
     assert!(output.contains("WROTE"), "{output:?}");
     assert!(output.contains("Haiku 5.5"), "{output:?}");
-    assert!(output.contains("Opus 5.5 High") && output.contains("24%"), "{output:?}");
+    assert!(output.contains("Opus 5.5 High") && output.contains("31%"), "{output:?}");
     assert!(output.contains("Sessão") && output.contains("Semana"), "{output:?}");
     assert!(output.contains("Compactar") && output.contains("Tempo"), "{output:?}");
 }
