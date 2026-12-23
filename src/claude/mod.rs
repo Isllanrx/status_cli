@@ -34,7 +34,7 @@ pub fn auto_compact(payload: &Payload) -> AutoCompact {
 }
 
 fn resolve(settings: &[Value], model: Option<&str>, var: impl Fn(&str) -> Option<String>) -> AutoCompact {
-    let disabled = var("DISABLE_AUTO_COMPACT").is_some_and(|value| truthy(&value));
+    let disabled = ["DISABLE_COMPACT", "DISABLE_AUTO_COMPACT"].iter().any(|name| var(name).is_some_and(|v| truthy(&v)));
     let enabled = settings.iter().find_map(|s| s["autoCompactEnabled"].as_bool()).unwrap_or(true);
     let window = var("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
         .as_deref()
@@ -166,6 +166,7 @@ mod tests {
     fn auto_compact_can_be_turned_off_by_setting_or_variable() {
         assert!(!resolve(&[json!({"autoCompactEnabled": false})], None, no_env).enabled);
         assert!(!resolve(&[], None, |name| (name == "DISABLE_AUTO_COMPACT").then(|| "1".to_owned())).enabled);
+        assert!(!resolve(&[], None, |name| (name == "DISABLE_COMPACT").then(|| "true".to_owned())).enabled);
         assert!(resolve(&[], None, no_env).enabled);
     }
 

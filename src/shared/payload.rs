@@ -94,6 +94,12 @@ pub struct Window {
     pub window_minutes: Option<u64>,
 }
 
+impl Window {
+    pub fn monthly(&self) -> bool {
+        self.window_minutes.is_some_and(|minutes| minutes > 8 * 24 * 60)
+    }
+}
+
 #[derive(Clone, Default, Deserialize)]
 pub struct Quota {
     #[serde(default, deserialize_with = "lenient")]

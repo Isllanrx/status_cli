@@ -43,6 +43,7 @@ struct Input {
 struct Usage {
     session: Option<Reading>,
     week: Option<Reading>,
+    monthly: bool,
 }
 
 pub fn host(name: &str) -> Option<Host> {
@@ -95,13 +96,17 @@ fn usage(host: Host, input: &Input, dir: &Path, now: u64) -> Option<Usage> {
     let limits = shared.and_then(|payload| payload.rate_limits);
     let usage = match limits {
         Some(limits) if limits.five_hour.is_some() || limits.seven_day.is_some() => {
-            Usage { session: window(limits.five_hour), week: window(limits.seven_day) }
+            let monthly = limits.seven_day.as_ref().is_some_and(Window::monthly);
+            Usage { session: window(limits.five_hour), week: window(limits.seven_day), monthly }
         }
         _ => {
             let key = identity.session_key()?;
             let session: Vec<&str> = ALL.iter().flat_map(|l| [l.session, l.quota]).collect();
             let week: Vec<&str> = ALL.iter().map(|l| l.week).collect();
-            Usage { session: state::read(dir, &key, &session), week: state::read(dir, &key, &week) }
+            let month: Vec<&str> = ALL.iter().map(|l| l.month).collect();
+            let weekly = state::read(dir, &key, &week);
+            let monthly = if weekly.is_none() { state::read(dir, &key, &month) } else { None };
+            Usage { session: state::read(dir, &key, &session), monthly: monthly.is_some(), week: weekly.or(monthly) }
         }
     };
     let current = |reading: Option<Reading>| {
@@ -110,7 +115,7 @@ fn usage(host: Host, input: &Input, dir: &Path, now: u64) -> Option<Usage> {
             _ => r,
         })
     };
-    let usage = Usage { session: current(usage.session), week: current(usage.week) };
+    let usage = Usage { session: current(usage.session), week: current(usage.week), monthly: usage.monthly };
     (usage.session.is_some() || usage.week.is_some()).then_some(usage)
 }
 
@@ -132,6 +137,7 @@ impl Usage {
 
     fn summary(&self, level: Level, now: u64) -> String {
         let l = labels();
+        let long = if self.monthly { l.month } else { l.week };
         let part = |label: &str, reading: &Option<Reading>| match reading {
             None => format!("{label} ?"),
             Some(Reading { pct, resets_at: Some(at) }) => {
@@ -139,7 +145,7 @@ impl Usage {
             }
             Some(Reading { pct, resets_at: None }) => format!("{label} {pct:.0}%"),
         };
-        let usage = format!("status_cli: {}, {}.", part(l.session, &self.session), part(l.week, &self.week));
+        let usage = format!("status_cli: {}, {}.", part(l.session, &self.session), part(long, &self.week));
         match level {
             Level::Fine => usage,
             Level::Near => format!("{usage} {}", l.limit_near),
@@ -191,6 +197,7 @@ mod tests {
         Usage {
             session: Some(Reading { pct: session, resets_at: Some(NOW + 70 * 60_000) }),
             week: Some(Reading { pct: week, resets_at: Some(NOW + 5 * 86_400_000) }),
+            monthly: false,
         }
     }
 
@@ -220,6 +227,8 @@ mod tests {
         );
         let full = usage(96.0, 20.0);
         assert!(full.summary(full.level(), NOW).ends_with(labels().limit_reached));
+        let monthly = Usage { monthly: true, ..usage(53.0, 20.0) };
+        assert!(monthly.summary(Level::Fine, NOW).contains(&format!(", {} 20% (", labels().month)));
     }
 
     #[test]

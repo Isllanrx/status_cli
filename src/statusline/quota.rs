@@ -41,7 +41,7 @@ pub fn read(payload: &Payload, now: u64, session: &mut Session, groups: Option<&
             let five = limits.and_then(|l| l.five_hour.as_ref());
             let week = limits.and_then(|l| l.seven_day.as_ref());
             let span = week.and_then(|w| w.window_minutes).map_or(SEVEN_DAYS_MS, |minutes| minutes * 60_000);
-            let long = if span > SEVEN_DAYS_MS + DAY_MS { labels().month } else { labels().week };
+            let long = if week.is_some_and(payload::Window::monthly) { labels().month } else { labels().week };
             vec![
                 quota(labels().session, used(five), resets_at(five), Some(FIVE_HOURS_MS), true, false),
                 quota(long, used(week), resets_at(week), Some(span), false, false),

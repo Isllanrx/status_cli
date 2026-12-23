@@ -260,7 +260,9 @@ dark panel behind both rows needs 256 colors or more and gets Powerline triangle
 Each host reports usage from its own last API response, so a terminal that has been idle for a while would show an
 older percentage than one in use. status_cli keeps the latest reading of each window in a shared file per host and
 account (`usage-claude.json`, `usage-codex.json`, `usage-agy.json` in the cache folder; `CLAUDE_CONFIG_DIR` and
-`CODEX_HOME` get their own file). The file also keeps what each session last reported; a session whose reading
+`CODEX_HOME` get their own file). The file also keeps the length of each window when the host reports it
+(`window_minutes`), so a session that has not heard from the server yet labels a 30-day window as the month too, and
+the `guard` hook names it the same way. The file also keeps what each session last reported; a session whose reading
 changed (or a session reporting for the first time) has just heard from the server, so its reading becomes the shared
 value, while a session repeating an old reading does not. Usage can go down inside a window (Codex rollouts show
 drops such as 97% to 93% with the same reset time), so the latest change wins, not the highest value. A reading with
@@ -339,9 +341,11 @@ then the first settings file that sets one, searched from managed (`managed-sett
 `workspace.project_dir`) to the user's `settings.json`. In each file the model's `modelSettings` entry (what
 `/autocompact` saves; matched by canonical ID, ignoring `[1m]` and date suffixes, `"auto"` meaning the default) beats
 the top-level `autoCompactWindow`. The window is capped at the model's context, and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`
-can only bring the threshold down. With `autoCompactEnabled: false` or `DISABLE_AUTO_COMPACT`, the segment shows the
-raw context as `contexto` (`total_input_tokens / context_window_size` on 2.1.336+). Not visible to status_cli: the `--autocompact` launch flag, `--settings`, and managed
-settings delivered by MDM, the registry or the claude.ai console.
+can only bring the threshold down. With `autoCompactEnabled: false`, `DISABLE_AUTO_COMPACT` or `DISABLE_COMPACT`, the segment shows the
+raw context as `contexto` (`total_input_tokens / context_window_size` on 2.1.336+). Not visible to status_cli as settings: the `--autocompact` launch flag, `--settings`, and managed
+settings delivered by MDM, the registry or the claude.ai console. On 2.1.336+ they are followed anyway: when the
+window the settings show disagrees with what the host reports (`total_input_tokens / used_percentage`, more than one
+point apart), the host's window is used.
 
 ## Usage limits for agents
 

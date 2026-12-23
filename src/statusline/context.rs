@@ -43,7 +43,8 @@ fn compact_progress(context: &ContextWindow, relative: bool, auto_compact: AutoC
     let (window, tokens) = if relative {
         let tokens = context.total_input_tokens;
         let derived = tokens.filter(|_| used > 0.0).map(|t| (t * 100.0 / used).min(size));
-        let window = configured.or(derived).unwrap_or(size);
+        let reported = |window: &f64| tokens.is_none_or(|t| used <= 0.0 || (t * 100.0 / window - used).abs() <= 1.0);
+        let window = configured.filter(reported).or(derived).unwrap_or(size);
         (window, tokens.unwrap_or(used / 100.0 * window))
     } else {
         (configured.unwrap_or(size), used / 100.0 * size)
@@ -141,6 +142,16 @@ mod tests {
         let json = r#"{"version":"2.1.400","context_window":{"used_percentage":50,"context_window_size":1000000}}"#;
         let window = AutoCompact { window: Some(400_000.0), ..AutoCompact::default() };
         assert_eq!(line(json, window), "Compactar 54%");
+    }
+
+    #[test]
+    fn a_window_the_settings_do_not_show_follows_the_host() {
+        let json = r#"{"version":"2.1.356","context_window":{"used_percentage":40,"context_window_size":1000000,
+                       "total_input_tokens":200000}}"#;
+        let saved = AutoCompact { window: Some(300_000.0), ..AutoCompact::default() };
+        assert_eq!(line(json, saved), "Compactar 43%");
+        let matching = AutoCompact { window: Some(500_000.0), ..AutoCompact::default() };
+        assert_eq!(line(json, matching), "Compactar 43%");
     }
 
     #[test]
