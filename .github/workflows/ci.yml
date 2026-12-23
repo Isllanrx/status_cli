@@ -122,6 +122,8 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq zsh fish ksh tcsh dash
       - if: runner.os == 'macOS'
+        timeout-minutes: 10
+        continue-on-error: true
         run: brew install fish nushell >/dev/null
       - run: |
           printf '{"session_id":"ci","model":{"display_name":"Opus 5.5"},"effort":{"level":"high"},"rate_limits":{"five_hour":{"used_percentage":72,"resets_at":%s}},"cost":{"total_duration_ms":60000}}' $(( $(date +%s) + 5400 )) > payload.json
