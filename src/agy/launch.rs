@@ -75,7 +75,36 @@ pub fn command(args: &[String], shim: Option<&Path>, feed: Option<(&str, &Path)>
 
 fn shell_path(exe: &Path) -> String {
     let path = exe.display().to_string();
-    if cfg!(windows) { path } else { format!("'{}'", path.replace('\'', r"'\''")) }
+    if !cfg!(windows) {
+        return format!("'{}'", path.replace('\'', r"'\''"));
+    }
+    if !path.contains(char::is_whitespace) {
+        return path;
+    }
+    let short = exe.parent().and_then(short_path).zip(exe.file_name()).map(|(dir, name)| dir.join(name));
+    match short.map(|short| short.display().to_string()) {
+        Some(short) if !short.contains(char::is_whitespace) => short,
+        _ => format!("\"{path}\""),
+    }
+}
+
+#[cfg(windows)]
+fn short_path(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let needed = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; needed as usize];
+    let written = unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), needed) };
+    (written > 0 && written < needed).then(|| OsString::from_wide(&buffer[..written as usize]).into())
+}
+
+#[cfg(not(windows))]
+fn short_path(_: &Path) -> Option<PathBuf> {
+    None
 }
 
 pub fn feed_file(dir: &Path, key: &str) -> Option<PathBuf> {
@@ -195,7 +224,7 @@ mod tests {
         let launch = command(&args(&["-c"]), None, Some(("42", exe)));
         assert_eq!(launch.args[0], "--settings");
         let settings: Value = serde_json::from_str(&launch.args[1]).unwrap();
-        let expected = if cfg!(windows) { "/opt/status cli/status_cli" } else { "'/opt/status cli/status_cli'" };
+        let expected = if cfg!(windows) { "\"/opt/status cli/status_cli\"" } else { "'/opt/status cli/status_cli'" };
         assert_eq!(settings["statusLine"]["command"], expected);
         assert_eq!(launch.args[2], "-c");
         assert!(launch.env.iter().any(|(key, value)| key == FEED_VAR && value == "42"));
@@ -203,6 +232,21 @@ mod tests {
         assert_eq!(own.args, args(&["--settings", "{}"]));
         assert!(!command(&[], None, None).env.iter().any(|(key, _)| key == FEED_VAR));
         assert!(feed_file(Path::new("x"), "../evil").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_status_line_path_with_spaces_runs_through_cmd() {
+        use std::os::windows::process::CommandExt;
+        let dir = env::temp_dir().join(format!("status cli {}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("status_cli.cmd");
+        fs::write(&script, "@echo ran").unwrap();
+        let line = shell_path(&script);
+        let output = std::process::Command::new("cmd").raw_arg("/c").raw_arg(&line).output().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ran", "{line}");
+        assert!(line.trim_end_matches('"').ends_with("status_cli.cmd"), "{line}");
     }
 
     #[test]

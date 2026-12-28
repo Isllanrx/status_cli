@@ -167,9 +167,11 @@ only (the rest of settings.json still loads; nothing is added when you pass your
 `agy-feed-<pid>.json` in the cache folder and prints a blank (U+2800), so agy's own line stays empty instead of
 showing twice. The wrapper reads the file again whenever it changes, counts `reset_in_seconds` down from its
 modification time and deletes it on exit. The path is absolute because a bare `status_cli` in agy's settings may
-resolve to another copy. On Windows it is not quoted: agy runs it through `cmd /c` from Go, which quotes an argument
-with spaces itself, and a pre-quoted path reaches cmd as `\"…\"`, which cmd cannot parse. Elsewhere it is
-single-quoted for `sh -c`.
+resolve to another copy. On Windows agy 1.6.4 hands it to `cmd /c` as it is, so a path with spaces
+(`C:\Users\First Last\…`) was cut at the first one and agy showed `Statusline Error`. Older versions quoted it, and a
+pre-quoted path reached cmd as `\"…\"`, which cmd cannot parse. A folder with spaces is therefore passed in its 8.3 form (`C:\Users\FIRSTL~1\…`),
+which works either way; on a volume without 8.3 names the path is double-quoted. The file name is never shortened,
+because `update` replaces the binary under the name it was started with. Elsewhere it is single-quoted for `sh -c`.
 
 A turn counts as stopped by the quota when the wrapper saw it running (`agent_state` `working` or `tool_use`) and the
 next payload outside those states has one of the current model's buckets spent (at least 99.5% used and not
